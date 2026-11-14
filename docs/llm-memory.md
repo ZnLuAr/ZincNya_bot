@@ -1,6 +1,6 @@
 # LLM Memory 系统文档
 
-> 最后更新：2026-09-28
+> 最后更新：2026-11-12
 > 
 > 我的记忆已经大于我的力量了……！（雾
 > 模型要是能有 1B 上下文的话……就可以力大砖飞不用搞这么复杂了……💦
@@ -36,7 +36,7 @@ LLM Memory 在重构之后已经变成了比较复杂的系统，文档略长。
 | 查看一条记忆包含哪些字段 | [数据模型](#数据模型) | `memory_entries` 表 |
 | 理解记忆是怎么被选中的 | [检索原理](#检索原理) → [Hybrid 详细文档](llm-memory-hybrid.md) | `retrieval.py` |
 | 在控制台添加、编辑、删除记忆 | [控制台命令](#控制台命令) | `/llm memory add`、`/llm memory edit` |
-| 处理模型申请的记忆操作 | [写入与审核](#写入与审核) | `review.py`、`action.py` |
+| 处理模型申请的记忆操作 | [写入与审核](#写入与审核) | `capability/memory.py`、`action.py` |
 | 启用、评测和验收混合检索 | [Hybrid 详细文档](llm-memory-hybrid.md) | 模型安装、calibration、验收门槛 |
 | 排查问题 | [常见问题](#常见问题) | `/llm memory status` |
 
@@ -73,8 +73,8 @@ Memory 由一个 SQLite 正本和一套「本轮选哪些记忆进 prompt」的�
 
 ```mermaid
 flowchart TB
-    input["① 接入层<br/><code>handlers/llm.py</code> · <code>messagePrep.py</code> · <code>models.py</code> · <code>state.py</code><br/>提取 MessageInput，防抖后由 GenerationRequest 派生 MemoryQuery，算出 includeContext"]
-    orchestration["② 编排层<br/><code>generation.py</code> · <code>contextBuilder.py</code> · <code>review.py</code> · <code>handlers/llmReview.py</code><br/>按 includeContext 检索，分流模型申请的记忆操作"]
+    input["① 接入层<br/><code>handlers/llm.py</code> · <code>messagePrep.py</code> · <code>models.py</code> · <code>state.py</code><br/>提取 MessageInput，防抖后由 TaskRequest 派生 MemoryQuery，算出 includeContext"]
+    orchestration["② 编排层<br/><code>task.py</code> · <code>contextBuilder.py</code> · <code>capability/memory.py</code> · <code>review/</code> · <code>handlers/llmReview.py</code><br/>按 includeContext 检索，分流模型申请的记忆操作"]
     strategy["③ 策略层<br/><code>memory/retrieval.py</code><br/>legacy / hybrid 分支、准入、融合、预算、注入前复核"]
     lexical["④ 词面打分<br/><code>memory/lexical.py</code><br/>BM25，无状态"]
     semantic["④ 语义打分<br/><code>memory/runtime.py</code> → <code>memory/encoder.py</code><br/>向量缓存与本地 ONNX 编码"]
@@ -123,9 +123,10 @@ flowchart TB
 | `utils/llm/memory/runtime.py` | 进程内语义运行时：向量缓存、后台索引与对账 |
 | `utils/llm/memory/selector.py` | LLM 选择后端的协议：构造候选和匿名请求，严格核验返回的 ID |
 | `utils/llm/client/memorySelection.py` | LLM 选择后端的单次异步传输，不复用主生成的重试链路 |
-| `utils/llm/memory/action.py` | 解析 `<MEMORY_ACTION>`，校验并执行模型申请的写入 |
-| `utils/llm/review.py` | 把模型的记忆操作分流到自动执行、控制台审核队列或 Telegram 审核卡 |
-| `handlers/llmReview.py` | Telegram 审核卡：按钮回调、`:edit` 编辑、`:fb` 反馈重试，以及 bot_data 里审核状态的过期清理 |
+| `utils/llm/memory/action.py` | 把模型输出的 `memory_action` 操作转成记忆操作对象，校验并执行模型申请的写入 |
+| `utils/llm/capability/memory.py` | 记忆操作能力：给模型的格式说明，以及把模型的记忆操作分流到自动执行、控制台审核队列或 Telegram 审核卡 |
+| `utils/llm/review/` | 审核项的存取、审核卡的文字与键盘、批准 / 重试 / 取消 / 编辑等审核动作 |
+| `handlers/llmReview.py` | Telegram 审核卡：按钮回调、`:edit` 编辑、`:fb` 反馈重试；按钮回调处理前先清理 bot_data 里过期的审核项（清理函数在 `utils/llm/review/items.py`） |
 | `utils/llm/contextBuilder.py` | 按 `includeContext` 检索记忆，把记忆块放进 prompt 的低信任层 |
 | `utils/command/llm/memoryCmd.py` | 控制台 `/llm memory` 命令 |
 | `utils/llm/memory/ui.py` | `/llm memory ui` 管理界面 |
@@ -177,7 +178,7 @@ pinned 仍在低信任块里，身份设定和安全规则应该写进 system pr
 
 ### Priority（优先级）
 
-取值 0-3，默认 0，上限由 `LLM_MEMORY_PRIORITY_CAP` 限定。每一档的含义只在写给模型的格式说明里约定（`_guardrails.py:MEMORY_ACTION_INSTRUCTIONS`）：
+取值 0-3，默认 0，上限由 `LLM_MEMORY_PRIORITY_CAP` 限定。每一档的含义只在写给模型的格式说明里约定（`utils/llm/capability/memory.py:_DESCRIPTION`）：
 
 | 值 | 约定含义 |
 | --- | --- |
@@ -216,7 +217,7 @@ hint 跟着正文走（`database.py:updateMemory`）：
 
 - 当正文或标签有变化，同时又没给新 hint 时，旧 hint 会自动清除；
 - 显式传空字符串表示清除，不传表示保留；
-- 模型提交的 hint 有换行或超长时，程序在解析阶段只丢弃 hint 并记一条警告，操作的其余部分照常校验（`action.py:_parseActionDict`）；如果这是一条只改 hint 的 update，丢弃后没有可改的字段，整条会被拒绝。
+- 模型提交的 hint 有换行或超长时，程序在解析阶段只丢弃 hint 并记一条警告，操作的其余部分照常校验（`action.py:parseActionDict`）；如果这是一条只改 hint 的 update，丢弃后没有可改的字段，整条会被拒绝。
 
 ---
 
@@ -372,9 +373,9 @@ LLM 看到记忆后，生成：
 
 ### 6. 模型可能生成记忆操作
 
-如果模型认为需要写入新记忆，会在回复里生成特殊标记（具体格式由 `review.py:_parseMemoryActions` 解析，不在此展开）。
+如果模型认为需要写入新记忆，会在输出里附一个 `memory_action` 操作（具体格式写在 `utils/llm/capability/memory.py` 给模型的说明里，不在此展开）。
 
-操作会被 `utils/llm/review.py` 拦截，进入审核流程。
+操作通过校验后交给同一文件的 `submitMemoryAction`，自动执行或进入审核流程。
 
 ### 7. 审核与执行
 
@@ -480,7 +481,7 @@ Memory 检索分两种模式：**Legacy**（默认，按 priority 配额）和 *
 
 ### 模型申请的操作格式
 
-模型会在回复里生成特殊标记（由 `review.py:_parseMemoryActions` 解析）。具体格式不在文档展开，但支持三种操作：
+模型在输出里附 `memory_action` 操作（由 `action.py:parseActionDict` 转成记忆操作对象）。具体格式不在文档展开，但支持三种操作：
 
 - `add`：新增记忆
 - `update`：修改已有记忆
@@ -496,7 +497,7 @@ Memory 检索分两种模式：**Legacy**（默认，按 priority 配额）和 *
 - **控制台模式：** `/llm review` 进入交互式审核界面
 - **Telegram 模式：** Bot 发送审核卡，ops 点击按钮或用 `:edit` 编辑
 
-审核队列在 `StateManager` 的进程内存里（`review.py:getReviewQueue()`），Bot 重启后清空。审核条目 TTL 24 小时（`LLM_REVIEW_TTL_SECONDS`），过期自动移除。
+审核队列在 `StateManager` 的进程内存里（`state.py:getReviewQueue()`），Bot 重启后清空。审核条目 TTL 24 小时（`LLM_REVIEW_TTL_SECONDS`），过期自动移除。
 
 #### 开启
 
@@ -508,7 +509,7 @@ Memory 检索分两种模式：**Legacy**（默认，按 priority 配额）和 *
   - `mode=pinned`（新增、升级、修改、删除）
   - 未知 mode（防止未来格式误当安全默认值）
 
-自动批准失败的操作会退回审核队列（`review.py:dispatchMemoryActions`），给 ops 一次重试或取消的机会。
+自动批准失败的操作会退回审核队列（`capability/memory.py:submitMemoryAction`），给 ops 一次重试或取消的机会。
 
 **为什么这样设计？** 模型目前几乎总把记忆写入 global，普通 global contextual 可以减少审核延迟；chat/user 与 pinned 仍必须让 ops 确认，避免扩大修改面。
 
@@ -803,5 +804,5 @@ sqlite3 data/llmMemory.db "DELETE FROM memory_entries;"
 ## 扩展阅读
 
 - **[Hybrid 详细文档](llm-memory-hybrid.md)** — 混合检索的算法原理、实验数据、启用流程、验收门槛
-- **[LLM 上下文组装](llm-context-assembly.md)** — Memory 块怎样和 Knowledge、History、URL 一起组装进 prompt
+- **[LLM 上下文组装](llm-context-assembly.md)** — Memory 块怎样和 Knowledge、History 一起组装进 prompt
 - **[LLM Handler 架构](llm-handler.md)** — 从收到消息到发出回复的完整流水线

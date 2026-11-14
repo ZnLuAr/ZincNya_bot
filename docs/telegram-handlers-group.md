@@ -1,6 +1,6 @@
 # Telegram Handler 分组与注册机制
 
-> 最后更新：2026-10-26
+> 最后更新：2026-11-12
 >
 > Written by ZincNya~ ❤
 
@@ -21,9 +21,8 @@
 - [当前 group 总览](#当前-group-总览)
 - [Group -1：全局消息收集](#group--1全局消息收集)
 - [Group 0：命令、回调与高优先级消息处理](#group-0命令回调与高优先级消息处理)
-- [Group 1：AFC 意图检测](#group-1afc-意图检测)
+- [Group 1：LLM 扩展上下文注入](#group-1llm-扩展上下文注入)
 - [Group 2：LLM 自动回复](#group-2llm-自动回复)
-- [当前无需重编排的原因](#当前无需重编排的原因)
 - [需要注意的边界](#需要注意的边界)
 - [建议约定](#建议约定)
 
@@ -85,7 +84,7 @@ Telegram handlers 由 [loader.py](../loader.py) 按模块注册表（[modulesReg
 |------:|------|------|
 | `-1` | [utils/core/appLifecycle.py](../utils/core/appLifecycle.py) | 按白名单范围保存来信，提交后通知当前聊天界面 |
 | `0` | 大多数 [handlers/](../handlers/) 模块 | 命令、按钮回调、reaction、shutdown mention dispatcher |
-| `1` | [handlers/afc.py](../handlers/afc.py) | AFC 意图检测，检测工具调用意图并注入上下文到 bot_data 推送层 |
+| `1` | 目前没有内置 handler | 留给需要先于 LLM 运行、向 bot_data 推送层写入扩展上下文的 handler |
 | `2` | [handlers/llm.py](../handlers/llm.py) | LLM 普通消息自动回复，消费 bot_data 推送层的扩展上下文 |
 
 ---
@@ -125,7 +124,7 @@ app.add_handler(MessageHandler(filters.ALL, messageCollector), group=-1)
 
 `_mentionDispatch()` 是当前唯一会抛出 `ApplicationHandlerStop` 的 Telegram handler。
 
-命中 shutdown 关键词后，它会阻断后续 group，避免同一条 `@bot 关机` 再进入 group 1 的 LLM 自动回复。
+命中 shutdown 关键词后，它会阻断后续 group，避免同一条 `@bot 关机` 再进入 group 2 的 LLM 自动回复。
 
 ### [handlers/llmCommand.py](../handlers/llmCommand.py)
 
@@ -190,28 +189,15 @@ app.add_handler(MessageHandler(filters.ALL, messageCollector), group=-1)
 
 ---
 
-## Group 1：AFC 意图检测
+## Group 1：LLM 扩展上下文注入
 
-### [handlers/afc.py](../handlers/afc.py)
+目前没有内置 handler 注册在这一组。它留给需要先于 LLM 运行、为当前消息准备扩展上下文的 handler：
 
-| Handler | 条件 | 说明 |
-|---------|------|------|
-| `MessageHandler(filters.TEXT & ~filters.COMMAND)` | 非命令文本消息 | 检测用户消息中的 AFC 工具调用意图 |
+- **早于 LLM**：在 group 2 的 LLM 处理前，把上下文块写入 bot_data 推送层
+- **晚于控制命令**：group 0 的 shutdown mention dispatcher 命中后会抛出 `ApplicationHandlerStop`，这一组和 LLM 都不会运行
+- **同组只执行第一个匹配的 handler**：这一组里放多个 handler 时，要用 filter 把它们各自匹配的消息分开
 
-AFC handler 放在 group 1 的原因：
-
-- **独占 group 1**：确保对每条 TEXT 消息都运行（无同 group 竞争）
-- **早于 LLM**：在 group 2 的 LLM 处理前完成工具上下文注入
-- **晚于控制命令**：group 0 的 shutdown mention dispatcher 命中后会抛出 `ApplicationHandlerStop`，阻止 AFC 和 LLM 运行
-
-工作流程：
-
-1. 检测用户消息中是否包含工具调用意图（calc / search / weather / datetime 等）
-2. 如果命中，将工具 API 文档和使用说明构建成上下文块
-3. 推入 `bot_data[f"llm_extra_blocks_{chatID}_{messageID}"]["afc"]`（bot_data 推送层）
-4. 后续 group 2 的 LLM handler 会读取并消费这个上下文块
-
-`auth=False`，依赖 group 2 的 LLM handler 做权限检查。
+写入格式与消费方式见 [bot-data-push-layer.md](bot-data-push-layer.md)。
 
 ---
 
@@ -226,9 +212,9 @@ AFC handler 放在 group 1 的原因：
 LLM 放在 group 2 的原因：
 
 - group 0 的 shutdown mention dispatcher 必须先看到 `@bot 关机/重启/运行状态`。
-- shutdown dispatcher 命中后会抛出 `ApplicationHandlerStop`，阻止 group 1 的 AFC 和 group 2 的 LLM 运行。
-- group 1 的 AFC 意图检测先运行，将工具上下文注入到 bot_data 推送层。
-- LLM 在最后运行，消费 bot_data 推送层中的所有扩展上下文（AFC / 未来可能的其他模块）。
+- shutdown dispatcher 命中后会抛出 `ApplicationHandlerStop`，阻止 group 1 和 group 2 的 handler 运行。
+- group 1 的上下文注入 handler（如果有）先运行，把扩展上下文写入 bot_data 推送层。
+- LLM 在最后运行，消费 bot_data 推送层中属于当前消息的所有扩展上下文。
 
 LLM handler 自己负责二次 gate：
 
@@ -253,10 +239,10 @@ loader 按注册表声明顺序加载模块，但模块加载顺序不应该作�
 
 ### 新增普通消息 handler 时要谨慎
 
-如果未来新增非命令 `MessageHandler`，需要先判断它和 LLM、AFC 的关系：
+如果未来新增非命令 `MessageHandler`，需要先判断它和 LLM 的关系：
 
 - 如果它应该优先于 LLM，并且命中后不应让 LLM 继续处理，应放在 group `0` 并在处理成功后抛出 `ApplicationHandlerStop`。
-- 如果它是上下文注入型（为 LLM 准备额外信息），应放在 group `1` 并写入 bot_data 推送层的独立槽位（参考 AFC 的实现）。
+- 如果它是上下文注入型（为 LLM 准备额外信息），应放在 group `1` 并写入 bot_data 推送层的独立槽位（见 [bot-data-push-layer.md](bot-data-push-layer.md)）。
 - 如果它只是旁路记录，不应阻断后续处理，应避免抛 stop。
 - 如果它是 LLM 之后的后处理，应放到 group `3` 或更后。
 
@@ -278,7 +264,7 @@ loader 按注册表声明顺序加载模块，但模块加载顺序不应该作�
 | Telegram 命令 `/xxx` | `0` | 通常否 |
 | CallbackQuery 按钮 | `0` | 通常否 |
 | 需要优先于 LLM 的自然语言控制 | `0` | 命中后是 |
-| 为 LLM 准备额外上下文（意图检测/工具注入等） | `1` | 否 |
+| 为 LLM 准备额外上下文 | `1` | 否 |
 | LLM 普通消息自动回复 | `2` | 否 |
 | LLM 后置处理/观测 | `3` | 通常否 |
 

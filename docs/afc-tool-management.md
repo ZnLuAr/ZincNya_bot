@@ -14,8 +14,8 @@ AFC 模块从被设计出来的那天起，就被定位成一个「可扩展框�
 
 于是就有了这套脚本——`scripts/afc_tools.py`，AFC 工具的专属管家。它负责的事情包括：
 
-- **总览**：有哪些工具、谁启用谁禁用、触发词长什么样（`list` / `show`）
-- **细查**：工具结构完不完整、触发正则编不编得过（`check`）
+- **总览**：有哪些工具、谁启用谁禁用、各自带了哪些文件（`list` / `show`）
+- **细查**：工具结构完不完整、入口函数在不在（`check`）
 - **开关**：临时关掉某个工具而不删文件（`enable` / `disable`）
 - **新建**：脚手架一键搭好新工具的骨架（`new`）
 - **装卸**：从 GitHub 装第三方工具、把不想要的请出去（`install` / `uninstall`）
@@ -65,7 +65,6 @@ python scripts/afc_tools.py uninstall <tool> [-f|--force]
 utils/afc/tools/mytool/
 ├── __init__.py      # 薄壳：async 入口函数定义在这里，转调 core.py
 ├── core.py          # 核心实现（复杂的逻辑都往这里塞）
-├── triggers.py      # KEYWORDS / PATTERNS 触发配置
 ├── config.py        # 工具自己的配置（环境变量从这里读）
 ├── README.md        # 工具自述
 └── afcTool.json     # 工具清单（manifest，详见后文）
@@ -105,11 +104,9 @@ __all__ = ["mytool"]
 
 这是因为 `check` 命令全程只做 AST 静态分析（原因见「安全边界」一节），它要在 `__init__.py` 的语法树里**亲眼看到**一个 `async def`。相比之下，纯 re-export 在 AST 里只是一个 `ImportFrom` 节点而非函数定义——运行时，registry 确实能顺着 import 找到函数，但 check 是看不到的，这个时候就会报「未在顶层定义任何 async 入口函数」。那么，与其让检查器去猜 import 链，不如统一约定：入口显式写在 `__init__.py` 里，对谁都可读。
 
-> calc 以前就是纯 re-export 的写法（`from .calculator import calculate`），这次已经改成薄壳了。
+> 四个内置工具的入口都**定义**在各自 `__init__.py` 顶层，check 都能在语法树里亲眼看到 `async def`：calc / datetime 的函数体只做一行转调（分别转给 `calculator.py` / `core.py`）；web 的 `readURL` 检查完参数就转给 `fetcher.py` 抓取，再把结果排成文字；weather 的壳稍厚一点——编排逻辑（参数校验、缓存、API 调用、错误分支）直接写在 `__init__.py` 里，缓存/HTTP/解析/格式化拆在 `cache.py` / `client.py` / `dateParser.py` / `formatter.py`。
 > 
-> 现在三个内置工具的入口都**定义**在各自 `__init__.py` 顶层，check 都能在语法树里亲眼看到 `async def`：calc / datetime 的函数体只做一行转调（分别转给 `calculator.py` / `core.py`）；weather 的壳稍厚一点——编排逻辑（参数校验、缓存、API 调用、错误分支）直接写在 `__init__.py` 里，缓存/HTTP/解析/格式化拆在 `cache.py` / `client.py` / `dateParser.py` / `formatter.py`。
-> 
-> 这样，三者的形态不完全一样，但「入口显式定义在 `__init__.py`」这条 check 真正在意的约定是一致的。
+> 这样，四者的形态不完全一样，但「入口显式定义在 `__init__.py`」这条 check 真正在意的约定是一致的。
 
 ### 为什么不能随手在 __init__.py 写裸帮助函数
 
@@ -128,7 +125,7 @@ __all__ = ["mytool"]
 | 文件 | 作用 | 是否进入 git |
 | --- | --- | --- |
 | `data/afcTools.json` | 每个工具的 `enabled` 开关（`enable`/`disable` 的落点） | 不进入 |
-| `data/afcToolsBuiltin.json` | 内置工具（weather/calc/datetime）的 manifest | **进入**（仓库提供） |
+| `data/afcToolsBuiltin.json` | 内置工具（weather/calc/datetime/web）的 manifest | **进入**（仓库提供） |
 | `data/afcToolsCustom.json` | 第三方工具的 manifest（`install` 时生成） | 不进入 |
 
 对于 `afcTools.json`，它的格式很简单：
@@ -140,6 +137,8 @@ __all__ = ["mytool"]
 ```
 
 值得说道的是它的宽松语义：**找不到条目就当启用**。一个工具第一次出现（刚 new 出来、刚 install 完），配置文件里根本没有它的名字，这时默认就是启用状态，不用先手动配置才能用。文件整个不存在或损坏时也一样，降级为「全部默认启用」。可以说，这个文件只记「谁被关掉了」，不记「谁开着」——这样新增工具的默认路径就是零配置直接可用。
+
+例外只有一种：内置工具可以在 manifest 里写 `"defaultEnabled": false`，声明自己默认停用，要等 `enable` 之后才启用。目前这样做的是 web。
 
 而为什么 `afcTools.json` 和 `afcToolsCustom.json` 需要 gitignore，builtin 那个却进仓库？道理和模块系统的 `modules.json` 一样：启用开关和装了哪些第三方工具，是体现了每个部署实例自己偏好的数据文件，跟仓库本身无关，塞进 git 只会制造无意义的合并冲突；而内置工具的 manifest 是仓库内容的一部分，得跟着代码走。
 
@@ -176,6 +175,7 @@ local-draft，可以理解为是一种「合法但未完成」的状态：bot �
 - `description`：描述
 - `testFile`：测试文件路径，扁平的 `tests/utils/afc/tools/test_<id>.py`（注意不在 `<id>/` 子目录里）
 - `dependencies`：pip 依赖列表。install 和 check 时会拿它跟 `requirements/*.txt`（依赖分组目录的全部文件）做模糊比对，找不到的包报出来提醒
+- `defaultEnabled`：写成 `false` 表示默认停用。只对内置工具有效——默认值只从 `data/afcToolsBuiltin.json` 读取
 
 ### 为什么缺了这四个就拒装
 
@@ -198,7 +198,6 @@ local-draft，可以理解为是一种「合法但未完成」的状态：bot �
   "description": "查询指定城市的天气信息（当天/明天/后天）",
   "files": [
     "utils/afc/tools/weather/__init__.py",
-    "utils/afc/tools/weather/triggers.py",
     "utils/afc/tools/weather/config.py",
     "utils/afc/tools/weather/cache.py",
     "utils/afc/tools/weather/client.py",
@@ -225,7 +224,7 @@ local-draft，可以理解为是一种「合法但未完成」的状态：bot �
 python scripts/afc_tools.py list            # 全部工具（默认）
 python scripts/afc_tools.py list -e         # 只看已启用
 python scripts/afc_tools.py list -d         # 只看已禁用
-python scripts/afc_tools.py list --full     # 附带触发词预览和文件数
+python scripts/afc_tools.py list --full     # 附带文件数
 ```
 
 实际输出长这样：
@@ -236,30 +235,29 @@ python scripts/afc_tools.py list --full     # 附带触发词预览和文件数
   [+] calc            计算器 (v1.0.0) [builtin]
   [+] datetime        日期时间 (v1.0.0) [builtin]
 
-提示：使用 show <tool> 查看详细信息，list --full 查看触发词
+已禁用工具（1 个）：
+  [-] web             网页读取 (v1.0.0) [builtin]
+
+提示：使用 show <tool> 查看详细信息，list --full 查看文件数
 ```
 
 每行依次是：状态标记（`[+]` 启用 / `[-]` 禁用）、工具 id、显示名、版本、来源。local-draft 工具没有 manifest，显示名退化为目录名，也没有版本号。
 
-加 `--full` 会多展开三行明细（触发词只预览前 3 个，免得刷屏）：
+加 `--full` 会在每个工具下面多一行文件数：
 
 ```
 已启用工具（3 个）：
   [+] weather         天气查询 (v1.0.0) [builtin]
-      关键词：天气, 气温, 温度 ... (共 8 个)
-      正则：.*天气.*怎么样, 会下雨吗, 明天.*冷 ... (共 4 个)
-      文件数：8 个
-  [+] calc            计算器 (v1.0.0) [builtin]
-      关键词：算, 计算, 等于 ... (共 9 个)
-      正则：.*算.*一下, .*等于多少, .*计算.*结果 ... (共 4 个)
       文件数：7 个
+  [+] calc            计算器 (v1.0.0) [builtin]
+      文件数：6 个
   [+] datetime        日期时间 (v1.0.0) [builtin]
-      关键词：现在几点, 几点了, 当前时间 ... (共 20 个)
-      正则： (共 0 个)
-      文件数：5 个
-```
+      文件数：4 个
 
-注意这些触发词是用 AST 从 `triggers.py` 里**静态**扒出来的，不是 import 之后读的——这个区别为什么是底线，留到「安全边界」讲。
+已禁用工具（1 个）：
+  [-] web             网页读取 (v1.0.0) [builtin]
+      文件数：4 个
+```
 
 ### show —— 看一个工具的底细
 
@@ -279,7 +277,6 @@ python scripts/afc_tools.py show weather
 
 文件：
   - utils/afc/tools/weather/__init__.py
-  - utils/afc/tools/weather/triggers.py
   - utils/afc/tools/weather/config.py
   - utils/afc/tools/weather/cache.py
   - utils/afc/tools/weather/client.py
@@ -289,15 +286,9 @@ python scripts/afc_tools.py show weather
 
 测试：
   - tests/utils/afc/tools/test_weather.py
-
-触发词（关键词）：
-  - 天气, 气温, 温度, 下雨, 晴, 阴, 冷不冷, 热不热
-
-触发词（正则）：
-  - .*天气.*怎么样, 会下雨吗, 明天.*冷, 今天.*热
 ```
 
-展示的信息全部来自 manifest + AST 静态提取。对 local-draft 工具，末尾会多一行提示：「此为 local-draft 工具（未登记到 builtin/custom manifest）」。
+展示的信息全部来自 manifest 和启用状态文件，不加载工具代码。对 local-draft 工具，末尾会多一行提示：「此为 local-draft 工具（未登记到 builtin/custom manifest）」。
 
 ### check —— 体检，全程 AST 静态分析
 
@@ -311,13 +302,12 @@ python scripts/afc_tools.py check
 正在检查工具完整性（AST 静态分析，不 import 工具代码）...
 
 [OK] weather
-  ✓ triggers.py 可解析，KEYWORDS(8) + PATTERNS(4)
 
 [OK] calc
-  ✓ triggers.py 可解析，KEYWORDS(9) + PATTERNS(4)
 
 [OK] datetime
-  ✓ triggers.py 可解析，KEYWORDS(20) + PATTERNS(0)
+
+[OK] web
 
 [OK] 所有工具检查通过
 ```
@@ -328,25 +318,19 @@ python scripts/afc_tools.py check
 
 - `__init__.py` 能被 AST 解析（缺失或语法错误直接 Error）
 - `__init__.py` 顶层至少定义一个 async 函数（薄壳约定的那条）
-- `triggers.py` 能被 AST 解析
-- `KEYWORDS` / `PATTERNS` 至少一个非空（都没有的话工具永远不会被触发）
-- `PATTERNS` 里每条正则都能 `re.compile()` 通过
 
 **建议（Warning）**，不阻断，但最好收拾一下：
 
 - `README.md` / `config.py` 缺失
 - 测试文件缺失（查 manifest 的 `testFile`，没登记则按惯例查 `tests/utils/afc/tools/test_<id>.py`）
-- 正则含嵌套量词（ReDoS 启发式，详见安全边界）
 - local-draft 未登记到 builtin/custom manifest
 - custom 工具 manifest 里的 `dependencies` 在 `requirements/*.txt` 中找不到（仅 custom 工具参与这项检测）
 
-来看一份带 Warning 的真实输出（临时造了个 draft 工具演示，正则里故意埋了个嵌套量词）：
+来看一份带 Warning 的输出（一个只有 `__init__.py` 的 draft 工具）：
 
 ```
 [!] draftdemo
-  ✓ triggers.py 可解析，KEYWORDS(1) + PATTERNS(1)
   ⚠ 未登记到 builtin/custom manifest（local-draft）
-  ⚠ ReDoS 风险：正则 "(x+)+$" 含嵌套量词
   ⚠ README.md 缺失（建议项）
   ⚠ config.py 缺失（建议项）
   ⚠ 测试文件缺失（建议项）：tests/utils/afc/tools/test_draftdemo.py
@@ -369,7 +353,7 @@ python scripts/afc_tools.py enable weather
 提示：重启 bot 后生效
 ```
 
-开关落在 `data/afcTools.json`，只改状态不动文件。生效时机是**重启 bot 之后**——因为触发词索引和工具 schema 都是启动时扫描构建的，运行中不会重扫。想临时让某个工具闭嘴（比如它的外部 API 挂了），用 disable 就比 uninstall 温和得多。
+开关落在 `data/afcTools.json`，只改状态不动文件。生效时机是**重启 bot 之后**——bot 进程读过一次 `afcTools.json` 之后就把启用状态缓存在内存里，而管理脚本是另一个进程，它改完文件，运行中的 bot 并不会重新读盘。想临时让某个工具闭嘴（比如它的外部 API 挂了），用 disable 就比 uninstall 温和得多。
 
 ### new —— 脚手架生成新工具
 
@@ -385,7 +369,6 @@ python scripts/afc_tools.py new mytool
 正在创建工具 mytool...
 
   [OK] utils/afc/tools/mytool/__init__.py
-  [OK] utils/afc/tools/mytool/triggers.py
   [OK] utils/afc/tools/mytool/config.py
   [OK] utils/afc/tools/mytool/core.py
   [OK] utils/afc/tools/mytool/README.md
@@ -395,20 +378,19 @@ python scripts/afc_tools.py new mytool
 [OK] 工具 mytool 创建成功
 
 下一步：
-  1. 编辑 triggers.py 补充触发词和正则
-  2. 编辑 config.py 补充工具配置（如需环境变量）
-  3. 实现 core.py 的 mytool（及拆分的内部逻辑）
-  4. 补充 tests/utils/afc/tools/test_mytool.py 的真实断言
-  5. 编辑 afcTool.json，补充 name/description/author，更新 files（如有新增文件）
-  6. 选择工具归属：
+  1. 编辑 config.py 补充工具配置（如需环境变量）
+  2. 实现 core.py 的 mytool（及拆分的内部逻辑）
+  3. 补充 tests/utils/afc/tools/test_mytool.py 的真实断言
+  4. 编辑 afcTool.json，补充 name/description/author，更新 files（如有新增文件）
+  5. 选择工具归属：
      - 作为内置工具：把 manifest 加入 data/afcToolsBuiltin.json
      - 作为第三方工具：发布到 GitHub，供 install 流程管理
-  7. 运行 python scripts/afc_tools.py check 验证
+  6. 运行 python scripts/afc_tools.py check 验证
 ```
 
 其中，`__init__.py` 中已经写好用于转调的薄壳，`core.py` 里留着 `NotImplementedError` 待填，测试文件也是能直接跑的空壳。工具名只允许小写字母、数字、下划线；若目录已经存在，则会拒绝生成工具的请求。
 
-注意，刚 new 出来的工具还是 local-draft ——而上面的第 6 步就是在给它上户口、决定它的归属。
+注意，刚 new 出来的工具还是 local-draft ——而上面的第 5 步就是在给它上户口、决定它的归属。
 
 ### install —— 从 GitHub 安装第三方工具
 
@@ -423,7 +405,7 @@ python scripts/afc_tools.py install <url> -f      # 覆盖已存在的同名工�
 ```
 正在从 https://github.com/<user>/<repo> (分支: main) 下载 6 个文件...
   [OK] utils/afc/tools/mytool/__init__.py
-  [OK] utils/afc/tools/mytool/triggers.py
+  [OK] utils/afc/tools/mytool/core.py
   ...
 安装文件...
   [OK] utils/afc/tools/mytool/__init__.py
@@ -434,7 +416,7 @@ python scripts/afc_tools.py install <url> -f      # 覆盖已存在的同名工�
 提示：重启 bot 后生效
 ```
 
-整条流程是：解析 URL → 按分支抓 `afcTool.json`（`--branch` 指定 > `main` > `master`）→ 校验 manifest 必需字段与 id 格式 → **先校验所有文件路径再下载** → 检查依赖 → 下载到与目标同盘的临时目录 → AST 校验 `triggers.py` → 原子落盘 → 最后才登记 `data/afcToolsCustom.json`。
+整条流程是：解析 URL → 按分支抓 `afcTool.json`（`--branch` 指定 > `main` > `master`）→ 校验 manifest 必需字段与 id 格式 → **先校验所有文件路径再下载** → 检查依赖 → 下载到与目标同盘的临时目录 → 原子落盘 → 最后才登记 `data/afcToolsCustom.json`。
 
 任何一步失败都会触发回滚清理，不留半成品。
 
@@ -463,12 +445,12 @@ python scripts/afc_tools.py update --all -y          # 批量更新
 工具 mytool：v1.0.0 → v1.1.0
   变更（2）：
     - utils/afc/tools/mytool/__init__.py
-    - utils/afc/tools/mytool/triggers.py
+    - utils/afc/tools/mytool/core.py
   未变（1）
 [!] 本地对这些文件的修改将被覆盖
 更新文件...
   [OK] utils/afc/tools/mytool/__init__.py
-  [OK] utils/afc/tools/mytool/triggers.py
+  [OK] utils/afc/tools/mytool/core.py
 
 [OK] 工具 mytool 已更新（新增 0 / 变更 2 / 恢复 0 / 删除 0）
 
@@ -527,7 +509,7 @@ python scripts/afc_tools.py uninstall weather -f    # 执意要删的话
 ```
 正在卸载工具 mytool...
   [OK] 删除 utils/afc/tools/mytool/__init__.py
-  [OK] 删除 utils/afc/tools/mytool/triggers.py
+  [OK] 删除 utils/afc/tools/mytool/core.py
   ...
 
 [OK] 工具 mytool 已卸载
@@ -546,9 +528,9 @@ python scripts/afc_tools.py uninstall weather -f    # 执意要删的话
 
 这是整套脚本的第一原则：**管理管道（install / check / list）绝不 import 任何工具代码**。
 
-> 搞这么大阵仗，是因为 import 即执行——Python 模块被 import 时，顶层代码会原样跑一遍。一个恶意工具只要在 `__init__.py` 顶层写一行，就能在 `check` 这种「我只是想检查一下」的命令里完成攻击。所以管道上对工具代码的所有了解——入口函数存不存在、KEYWORDS/PATTERNS 是什么——全部通过 AST 静态分析拿到：把文件解析成语法树，在树里找 `AsyncFunctionDef` 节点、找顶层赋值的字符串列表，一个字节都不执行。
+> 搞这么大阵仗，是因为 import 即执行——Python 模块被 import 时，顶层代码会原样跑一遍。一个恶意工具只要在 `__init__.py` 顶层写一行，就能在 `check` 这种「我只是想检查一下」的命令里完成攻击。所以管道上对工具代码的所有了解——文件能不能解析、入口函数存不存在——全部通过 AST 静态分析拿到：把文件解析成语法树，在树的顶层找 `AsyncFunctionDef` 节点，一个字节都不执行。
 > 
-> 这里会有个**重要的区分**：bot 启动时，`_scanTriggers` / `_scanTools` 是会 import 已安装工具的 `triggers` 和 `__init__`（连带 `core`）的——那是「工具已经被信任、正式上岗」之后的正常加载，在信任边界以内。「绝不 import」专指管理脚本管道在「尚未信任」的阶段。这是两码事，各管各的。
+> 这里会有个**重要的区分**：bot 运行时，registry 的 `_scanTools` 是会 import 已安装工具的 `__init__`（连带 `core`）的——那是「工具已经被信任、正式上岗」之后的正常加载，在信任边界以内。「绝不 import」专指管理脚本管道在「尚未信任」的阶段。这是两码事，各管各的。
 
 ### 路径校验：realpath + commonpath
 
@@ -580,10 +562,6 @@ manifest 里的每个文件路径，写盘前都要过 `_assertSafeToolPath`：
 
 同一批安全思路也回填到了模块管理那边：`scripts/module.py` 的 `installFromGitHub` / `cmdUninstall` 改用同款 `_assertSafeModulePath`（realpath+commonpath，并保留原有的 `handlers/` 或 `utils/` 前缀要求），不再用 startswith 子串判断。
 
-### ReDoS 只是启发式提醒
-
-`check` 和 `install` 会用一条简单的正则去嗅探嵌套量词（`(x+)+` 这类形态），命中报 Warning 而不是 Error。这是因为启发式有假阳性——有些嵌套量词实际是无害的——所以只提醒开发者自查，不替人下结论。触发词正则会在每条用户消息上跑，真塞一个灾难性回溯进去，bot 会被自己的工具卡脖子，所以还是值得多看一眼的说。
-
 ---
 
 ## 把工具发到 GitHub 给别人装
@@ -596,7 +574,6 @@ afc-mytool/                  # GitHub 仓库
 ├── utils/afc/tools/mytool/  # 工具文件按项目相对路径原样摆放
 │   ├── __init__.py
 │   ├── core.py
-│   ├── triggers.py
 │   ├── config.py
 │   └── README.md
 └── tests/utils/afc/tools/
@@ -638,9 +615,7 @@ afc-mytool/                  # GitHub 仓库
 1. **版本号比较是简易规则，不是严格 semver**。`update` 的版本比较只认「数字段 + 后缀」；semver 的复杂玩法（构建元数据、预发行通道排序）一律当不可比，退化为纯字节比对——反正字节才是裁决，影响其实有限。
 2. **没有手动 rollback 命令**。update 失败会自动回滚（备份-还原），但成功后备份即删——想退回旧版只能 uninstall 再装旧版。备份是单槽的：上次回滚失败留下的救援副本，会被下次 update 覆盖。
 3. **不支持本地路径安装**。`install` 只认 GitHub URL（`https://github.com/<user>/<repo>`），还没有 `--local <path>`。本地捣鼓请直接用 `new` 或者手工摆目录走 local-draft 路线。
-4. **触发词冲突无优先级**。两个工具的触发词重叠时，意图检测会把候选都返回，交给 LLM 自己选——没有「谁优先」的机制（这也是 afc.md 里就承认的局限）。
-5. **ReDoS 检测只是启发式**。嵌套量词嗅探有假阳性也有漏网之鱼，只报 Warning，最终的判断还是在人。
-6. **enable/disable 要重启才生效**。触发词索引和工具 schema 都是启动时扫一次建好的，运行中不会热重载。update 同理——更新完也提示重启。
+4. **enable/disable 要重启才生效**。启用状态在 bot 进程里是内存缓存，工具代码也只在第一次用到时扫描、import 一次，运行中不会热重载。update 同理——更新完也提示重启。
 
 ---
 
@@ -648,5 +623,5 @@ afc-mytool/                  # GitHub 仓库
 
 - `scripts/afc_tools.py` — 本文档的主角，九个命令的实现
 - `utils/afc/toolManager.py` — 三个状态文件的读写与启用判定
-- [docs/afc.md](afc.md) — AFC 架构文档：意图检测、registry、工具的运行时加载
+- [docs/afc.md](afc.md) — AFC 架构文档：registry、工具的运行时加载、调用的校验与执行
 - [docs/module-management.md](module-management.md) — 模块管理系统：粗粒度那一层，设计思路同源

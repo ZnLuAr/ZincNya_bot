@@ -1,6 +1,6 @@
 # LLM Handler 架构文档
 
-> 最后更新：2026-10-26
+> 最后更新：2026-11-13
 >
 > Written by ZincNya~ ❤
 
@@ -14,16 +14,14 @@
 
 - 一条消息从进入 handler 到最终回复/被审核/被丢弃，经过了哪些阶段；
 - 每个 helper 函数为什么存在，以及它解决了什么问题；
-- 防抖、触发、审核、URL、图片这些相对独立的机制是如何相互作用的；
+- 防抖、触发、审核、图片这些相对独立的机制是如何相互作用的；
 - 哪些行为是刻意保持的边界，不能"顺手统一"。
 
 ## 目录
 
 - [设计决策](#设计决策)
-  - [为什么拆成大量小 helper](#为什么拆成大量小-helper)
+  - [函数与模块边界](#函数与模块边界)
   - [为什么 `_runLLMPipeline` 要做成后台任务](#为什么-_runllmpipeline-要做成后台任务)
-  - [为什么 URL 读取必须满足触发条件且能读取到存在意图才执行](#为什么-url-读取必须满足触发条件且能读取到存在意图才执行)
-  - [为什么 reply-to 只贡献 URL 候选，不贡献意图](#为什么-reply-to-只贡献-url-候选不贡献意图)
   - [为什么三种 auto mode 不合并](#为什么三种-auto-mode-不合并)
 - [文件结构](#文件结构)
 - [处理流水线总览](#处理流水线总览)
@@ -31,9 +29,9 @@
 - [变量生命周期（谁在哪一步、叫什么名字）](#变量生命周期谁在哪一步叫什么名字)
 - [同步阶段：`handleLLMMessage`](#同步阶段handlellmmessage)
 - [后台阶段：`_runLLMPipeline`](#后台阶段_runllmpipeline)
+- [工作上下文与执行记录](#工作上下文与执行记录)
 - [触发判断](#触发判断)
 - [防抖聚合](#防抖聚合)
-- [URL 读取集成](#url-读取集成)
 - [图片处理](#图片处理)
 - [回复分发（`autoMode`）](#回复分发automode)
 - [上下文组织](#上下文组织)
@@ -60,27 +58,6 @@
 
 后台任务不受同步 handler 的 `@handleTelegramErrors` 保护，因此需要在任务内部记录异常，并重新抛出 `CancelledError`。
 
-### 为什么 URL 读取必须满足触发条件且能读取到存在意图才执行
-
-URL 抓取不会单独触发 LLM；裸发链接不会主动联网。
-
-必须同时满足三条限制：
-
-1. LLM 已经按现有规则被触发（私聊、`@bot` mention、或群聊关键词）；
-2. 当前用户消息表达了明确的读取意图；
-3. `urlReadEnabled` 已开启。
-
-这些条件限制了无意触发的外部请求，并降低 SSRF 风险。
-
-### 为什么 reply-to 只贡献 URL 候选，不贡献意图
-
-回复一条带 URL 的消息说"帮我看看"是合理场景，所以 reply-to 的文本必须能提供 URL 候选。但不能把回复文本里的读取指令当作有效意图。
-
-这样可以避免引用内容中的指令替当前用户表达抓取意图：
-
-- `urlIntentText` 只取自用户本次发送的原文；
-- `urlCandidateText` 才合并当前文本与回复消息，仅用来提取链接。
-
 ### 为什么三种 auto mode 不合并
 
 `autoMode` 有三种分发路径：
@@ -98,7 +75,7 @@ URL 抓取不会单独触发 LLM；裸发链接不会主动联网。
 ```
 handlers/
 ├── llm.py              # 本文档主体：LLM 消息处理入口
-├── llmReview.py        # Telegram 审核消息发送、按钮 callback、:edit / :fb（卡片渲染在 utils/llm/review.py）
+├── llmReview.py        # Telegram 审核按钮 callback、:edit / :fb（审核卡由 utils/llm/capability/ 发出）
 └── llmCommand.py       # /llm ops 命令
 
 utils/
@@ -109,22 +86,38 @@ utils/
 
 utils/llm/
 ├── __init__.py         # 统一导出
-├── config.py           # 配置：开关、模式、模型、触发、记忆、URL
+├── config.py           # 配置：开关、模式、模型、触发、记忆
 ├── state.py            # 运行时状态：速率限制、防抖缓冲与 one-shot context
-├── contextBuilder.py   # 上下文组装（背景侧：memory + history + URL）
+├── contextBuilder.py   # 上下文组装（背景侧：memory + knowledge + history）
 ├── messagePrep.py      # Telegram 消息正文、引用与来源提取
-├── models.py           # 消息、生成请求、结果和分发输出的数据对象
-├── generation.py       # 首次生成与审核重试共用的生成流程
+├── models.py           # 消息、任务请求和收集结果的数据对象
+├── task.py             # 任务入口：首次生成与审核重试共用（runRequest / collectOutput）
 ├── trigger.py          # 群聊触发判断（私聊 / @entity / 关键词）
 ├── promptSafety.py     # 提示注入防护（分隔符中和）
-├── urlIntent.py        # URL 读取意图词库（urlReader 依赖）
-├── urlReader.py        # URL 提取、意图判断、安全抓取、内容提取
-├── review.py           # 回复分发与审核队列处理
 ├── vision.py           # 图片引用提取与下载
 ├── client/
-│   ├── _generate.py    # generateReply：主 LLM 调用
+│   ├── _generate.py    # prepareModelInput / requestModelOutput：准备模型输入、发起单次模型请求
 │   ├── _guardrails.py  # SYSTEM_GUARDRAILS 安全规则
 │   └── _request.py     # 重试策略
+├── context/
+│   ├── store.py        # 上下文、任务与加密操作记录的事务存储
+│   ├── journal.py      # 存储初始化、执行前后的保存适配与前序记录的历史块渲染
+│   └── runtime.py      # 运行任务登记（停止入口）与同上下文执行权串行
+├── operation/
+│   ├── types.py        # 操作、结果、任务信息与能力契约
+│   ├── capabilities.py # 外部能力列表（能力模块初始化时登记）
+│   ├── parser.py       # 模型输出里操作块的整批解析
+│   ├── prompt.py       # 给模型的协议说明与操作记录
+│   └── loop.py         # 顺序工作循环 runTask
+├── capability/
+│   ├── message.py      # 发言能力：说明、校验、三态送出、错误分类与重发
+│   ├── memory.py       # 记忆操作能力：说明、校验、自动执行或送审
+│   └── reaction.py     # 回应能力：给触发消息加 emoji reaction，不经审核
+├── review/
+│   ├── items.py        # 审核项的创建与存取（控制台队列与 Telegram 的 bot_data）
+│   ├── cards.py        # Telegram 审核卡的文字与键盘
+│   ├── console.py      # 控制台展示文字、重试产生的记忆操作入队
+│   └── actions.py      # 批准 / 重试 / 补充反馈重试 / 取消 / 编辑
 ├── memory/
 │   ├── types.py        # MemoryTurn / MemoryQuery 等跨入口数据契约
 │   ├── action.py       # 记忆操作解析、校验、执行
@@ -157,18 +150,24 @@ flowchart TD
     D --> E[下载图片并附加扩展块]
     E --> G[写入防抖缓冲并创建或重置后台任务]
     G --> H[_runLLMPipeline 等待防抖窗口]
-    H --> I[取出 MessageInput 批次并构建 GenerationRequest]
-    I --> J[按正文意图和候选文本读取 URL]
-    J --> K[generateResponse：调用模型并校验记忆操作]
-    K --> L[构建 GenerationResult 与 GeneratedOutput]
-    L --> M[dispatchGeneratedOutput：发送或进入审核]
+    H --> I[取出 MessageInput 批次；没有管理员时提示并结束]
+    I --> J[构建 TaskRequest]
+    J --> K[runRequest：操作循环调用模型，整批解析并校验操作]
+    K --> L[message 操作：deliverMessage 直接发送或送审]
+    K --> M[memory_action 操作：submitMemoryAction 自动执行或送审]
+    K --> N[tool 等外部能力：由登记它的模块执行]
+    L --> O[实际结果记入操作记录；任务未结束则带着记录再次调用模型]
+    M --> O
+    N --> O
 ```
+
+模型的每次输出是一批操作：发言（`message`）、记忆操作（`memory_action`）和工具调用（`tool`）都是操作。操作循环（`utils/llm/operation/`）按顺序校验并处理它们，把每个操作的实际结果交还模型，直到模型声明结束或模型调用次数达到 `LLM_TASK_MAX_MODEL_CALLS`。工具调用一侧的细节见 [afc.md](afc.md)。
 
 ---
 
 ## 数据载体与检索查询
 
-一条消息从入口到分发，主要经由 `MessageInput`、`GenerationRequest`、`GenerationResult` 和 `GeneratedOutput` 几个 frozen dataclass 传递。前两者描述输入和生成所需数据，后两者分别描述生成结果和待分发输出。来源身份统一保存在 `MessageOrigin`，审核展示数据使用 `DisplayBlocks`。这些跨模块数据类集中定义在 `utils/llm/models.py`。
+一条消息从入口到分发，主要经由 `MessageInput`、`TaskRequest` 和 `CollectedOutput` 几个 frozen dataclass 传递。前两者描述输入和生成所需数据，一条发言送出或送审时需要的回复对象、审核展示快照和重试输入也都从 `TaskRequest` 取；`CollectedOutput` 是审核重试用的收集式入口（`collectOutput`）交回的结果。来源身份统一保存在 `MessageOrigin`，审核展示数据使用 `DisplayBlocks`。这些跨模块数据类集中定义在 `utils/llm/models.py`。
 
 memory 使用独立的 `MemoryTurn` / `MemoryQuery` 检索契约；它们保留检索所需的当前消息、原始引用和审核反馈，不把检索输入混进展示字符串。
 
@@ -177,20 +176,20 @@ flowchart LR
     M[Telegram update] --> P[prepareMessageInput]
     P --> MI[MessageInput：正文、引用、来源、MemoryTurn]
     MI --> B[防抖缓冲]
-    B --> R[GenerationRequest：整批消息与派生输入]
-    R --> G[generateResponse]
-    G --> GR[GenerationResult：回复与校验通过的记忆操作]
-    GR --> O[GeneratedOutput：生成结果与审核展示快照]
-    O --> D[dispatchGeneratedOutput]
-    MI -. MemoryTurn .-> MQ[GenerationRequest.memoryQuery]
+    B --> R[TaskRequest：整批消息与派生输入]
+    R --> G[runRequest：操作循环]
+    G --> D[deliverMessage：一条发言，回复对象与展示快照取自 TaskRequest]
+    G --> MA[submitMemoryAction：校验通过的记忆操作]
+    MI -. MemoryTurn .-> MQ[TaskRequest.memoryQuery]
     MQ --> C[buildConversationContext / retrieveMemoryContext]
     C --> G
-    R -. 审核重试复用 .-> G
+    R -. 审核重试复用 .-> RG[collectOutput：只收集不送出]
+    RG --> GR[CollectedOutput：合并后的回复与校验通过的记忆操作]
 ```
 
-这些共享载体均为 `@dataclass(frozen=True, kw_only=True)`，以防字段顺序调整引发位置构造错位；frozen 则预防 in-flight 改写（需要更新字段时用 `dataclasses.replace`）。`MemoryTurn` 与 `MemoryQuery` 同样是不可变纯数据对象；反馈作为 `generateResponse` 的单次参数使用，不写回原始请求。
+这些共享载体均为 `@dataclass(frozen=True, kw_only=True)`，以防字段顺序调整引发位置构造错位；frozen 则预防 in-flight 改写（需要更新字段时用 `dataclasses.replace`）。`MemoryTurn` 与 `MemoryQuery` 同样是不可变纯数据对象；反馈作为 `collectOutput` 的单次参数使用，不写回原始请求。
 
-**引用/当前的结构化拆分**（展示侧）：`prepareMessageInput` 将完整引用文本保存在 `MessageInput.replyText`，并创建对应的 `MemoryTurn`；prompt 由 `GenerationRequest.userMessage` 按消息逐条派生，引用与当前正文分别标记。审核展示则由 `GenerationRequest.displayPairs` 派生，再组合进 `DisplayBlocks`。渲染函数在 `utils/llm/review.py`：每条消息一个 blockquote，引用与当前消息合并在同一块内，以粗体小节区分。审核项同时保存便于阅读的 `displayOriginalMsg` 和供重试复用的 `generationRequest`，两者用途不同。
+**引用/当前的结构化拆分**（展示侧）：`prepareMessageInput` 将完整引用文本保存在 `MessageInput.replyText`，并创建对应的 `MemoryTurn`；prompt 由 `TaskRequest.userMessage` 按消息逐条派生，引用与当前正文分别标记。审核展示则由 `TaskRequest.displayPairs` 派生，再由 `TaskRequest.displayBlocks` 组合进 `DisplayBlocks`。渲染函数在 `utils/llm/review/cards.py`：每条消息一个 blockquote，引用与当前消息合并在同一块内，以粗体小节区分。审核项同时保存便于阅读的 `displayOriginalMsg` 和供重试复用的 `request`，两者用途不同。
 
 **字段明细以各模块 docstring 为准，本文档只描述流转**——docstring 是单一事实源，避免双处维护漂移。
 
@@ -200,7 +199,7 @@ flowchart LR
 
 一条用户消息从 Telegram update 进入后，会分别形成生成输入、记忆检索输入和审核展示数据。这一节按当前对象说明各份数据从哪里来、在哪里派生。
 
-文本处理有 prompt、展示和 memory 检索三种用途。`prepareMessageInput` 提取清理后的正文、引用和来源；`GenerationRequest` 分别派生 prompt 文本、URL 输入和审核展示配对；memory 线始终沿 `MemoryTurn` / `MemoryQuery` 传递结构化原始数据，不从展示字符串反解析。
+文本处理有 prompt、展示和 memory 检索三种用途。`prepareMessageInput` 提取清理后的正文、引用和来源；`TaskRequest` 分别派生 prompt 文本和审核展示配对；memory 线始终沿 `MemoryTurn` / `MemoryQuery` 传递结构化原始数据，不从展示字符串反解析。
 
 ### 全链流程图
 
@@ -214,29 +213,28 @@ flowchart TD
     D --> E[下载图片并保存 images / imageNotes]
     E --> F[消费 bot_data 中本条消息的 extraBlocks]
     F --> G[防抖缓冲：保留 MessageInput]
-    G --> H[GenerationRequest：聚合消息并确定 includeContext]
-    H --> I[派生 userMessage、urlIntentText、urlCandidateText]
-    I --> J[generateResponse：generateReply]
-    J --> K[GenerationResult.reply]
+    G --> H[TaskRequest：聚合消息并确定 includeContext]
+    H --> I[派生 userMessage]
+    I --> J[runRequest：prepareModelInput 准备一次模型输入]
+    J --> K[操作循环：每次调用模型走 requestModelOutput]
+    K --> L[模型输出的操作：message / memory_action / tool]
 ```
 
 **展示线**（给人类管理员看的）——由同一批 `MessageInput` 独立派生：
 
 ```mermaid
 flowchart TD
-    A[MessageInput.replyText 与 text] --> B[GenerationRequest.displayPairs]
-    A --> C[GenerationRequest.displayOriginalMsg]
-    B --> D[handlers/llm.py 组合 DisplayBlocks]
-    C --> E[追加图片标注与 URL 摘要]
+    A[MessageInput.replyText 与 text] --> B[TaskRequest.displayPairs]
+    A --> C[TaskRequest.displayOriginalMsg：用户名前缀、图片标注与正文]
+    B --> D[TaskRequest.displayBlocks：组合 DisplayBlocks]
     D --> F[renderOriginalMsgBlock：按消息呈现引用和正文]
-    E --> G[GeneratedOutput.displayOriginalMsg]
     F --> H[Telegram 审核卡或 console / chatScreen 审核项]
-    G --> H
-    G --> I[审核日志]
-    H -. 审核重试不使用展示文本 .-> J[GenerationRequest]
+    C --> H
+    C --> I[审核日志]
+    H -. 审核重试不使用展示文本 .-> J[TaskRequest]
 ```
 
-`displayOriginalMsg` 是给审核者阅读、日志记录用的展示文本，不作为重试的模型输入。回复审核项另外保存原始 `generationRequest`，后续重试从该请求重新生成。
+`displayOriginalMsg` 是给审核者阅读、日志记录用的展示文本，不作为重试的模型输入。回复审核项另外保存原始请求（键 `request`），后续重试从该请求重新生成。
 
 ### `originalMsg` 的语义随端点变化
 
@@ -244,11 +242,11 @@ flowchart TD
 
 | 容器 | `originalMsg` 是什么 |
 |------|---------------------|
-| 回复审核项（队列 item / bot_data 条目） | 用户原始消息 = `displayOriginalMsg`（含用户名前缀 + 标注 + URL 摘要） |
+| 回复审核项（队列 item / bot_data 条目） | 用户原始消息 = `displayOriginalMsg`（含用户名前缀 + 图片标注） |
 | memory 审核项 | **触发该记忆操作的用户消息**（不是 LLM 回复） |
 | `renderReviewCard(originalMsg, reply, ...)` 的参数 | 上面 reply 项的 originalMsg；有 `displayBlocks` 时只当退化兜底用 |
 
-`_retryReplyReview` 从审核项读取 `generationRequest` 并调用 `generateResponse`。`originalMsg` 仅用于审核展示和日志；它包含的人名前缀、图片/URL 标注不作为模型输入。缺少原始请求时，重试明确报错。
+`_retryReplyReview` 从审核项读取 `request` 并调用 `collectOutput`。`originalMsg` 仅用于审核展示和日志；它包含的人名前缀、图片标注不作为模型输入。缺少原始请求时，重试明确报错。
 
 ---
 
@@ -266,8 +264,8 @@ async def handleLLMMessage(update, context):
 
 | 序号 | 调用 | 职责 |
 |------|------|------|
-| 1 | `_takeExtraBlocks(context, message)` | 按 chat ID 和 message ID 消费本条消息的扩展上下文 |
-| 2 | `getLLMEnabled()`、`update.message` | 检查全局开关和消息对象；无消息或关闭时返回 |
+| 1 | `update.message`、`_takeExtraBlocks(context, message)` | 无消息时返回；否则按 chat ID 和 message ID 消费本条消息的扩展上下文 |
+| 2 | `getLLMEnabled()` | 检查全局开关；关闭时返回 |
 | 3 | `getRawMessageText(message)`、命令判断 | 读取文本/caption；`/` 开头消息不进入 LLM |
 | 4 | `handleEditReply(...)`、`handleFeedbackRetry(...)` | 消费编辑或反馈重试消息 |
 | 5 | 授权、正文、触发和限流检查 | 检查白名单、正文非空、聊天触发条件及用户冷却 |
@@ -276,7 +274,7 @@ async def handleLLMMessage(update, context):
 | 8 | 附加扩展块、`_downloadMessageImages(...)` | 把扩展块、图片数据及失败说明写入 `MessageInput` |
 | 9 | `_enqueueLLMDebounce(...)` | 将 `MessageInput` 入缓冲，取消旧任务并重新计时 |
 
-`prepareMessageInput` 只负责从 Telegram 消息提取来源、清理正文、引用和上下文标记。它不拼 prompt，也不决定 URL 抓取；`GenerationRequest` 在后台根据完整批次派生模型输入、URL 意图/候选文本和审核展示内容。图片下载之后，结果及失败说明保存在 `MessageInput` 中。
+`prepareMessageInput` 只负责从 Telegram 消息提取来源、清理正文、引用和上下文标记。它不拼 prompt；`TaskRequest` 在后台根据完整批次派生模型输入和审核展示内容。图片下载之后，结果及失败说明保存在 `MessageInput` 中。
 
 ---
 
@@ -291,7 +289,8 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 - 跑在 `asyncio.create_task` 中，与同步阶段断开
 - **`@handleTelegramErrors` 不生效**（装饰器只覆盖同步阶段），后台任务自行捕获并记录异常
 - `CancelledError` 必须重新 raise（让替换后的新任务能接管）
-- 只有 `generateResponse` 成功返回结果，才会新增 `addRateLimit(userID)` 冷却；生成失败不计入限制
+- 状态卡是 on/off 模式的启动门槛：至少一位管理员收到卡才开始调用模型。`taskID` 在入口预生成，既是停止按钮的 callback 也是持久化任务记录的主键；审核重试复用旧请求但不传 `taskID`，自动拿到新 ID，不会撞库
+- 模型至少成功响应过一次，才会新增 `addRateLimit(userID)` 冷却；输入准备出错或第一次模型请求就失败的不计入限制
 
 ### 步骤细节
 
@@ -299,13 +298,33 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 |------|------|------|
 | 1 | `asyncio.sleep(LLM_DEBOUNCE_SECONDS)` | 用户连续发消息时会被新任务取消 |
 | 2 | `popPendingMessages(debounceKey)` | 取出有序 `MessageInput` 批次；空批次则返回 |
-| 3 | 创建 `GenerationRequest` | 保存消息批次；任一消息启用上下文或 one-shot 标记生效时加载上下文 |
-| 4 | `readURLContextsForUserText(...)` | 从请求派生当前正文意图和正文/引用候选；满足开关、意图和有效 URL 才抓取 |
-| 5 | 派生展示快照 | 从请求生成展示原文和 `DisplayBlocks`，附加图片标注及 URL 摘要 |
+| 3 | `getAutoMode()`、`getOperatorsWithPermission(Permission.LLM)` | 任务开始时读一次；一位管理员都没有时发提示（`_HINT_NO_OPS`）并结束，不调用模型，也不消费 one-shot 标记 |
+| 4 | 创建 `TaskRequest` | 保存消息批次；任一消息启用上下文或 one-shot 标记生效时加载上下文。展示原文和 `DisplayBlocks`（前缀只放图片标注）是它的派生属性，用到时再取 |
+| 5 | 生成 `taskID`、`_sendTaskStatusCards(...)` | on/off 模式向每位管理员投递任务启动状态卡（含触发消息预览与停止按钮）；一位都没送达时不调用模型，向触发方发提示（`_HINT_STATUS_FAIL`）并结束。console 模式不投卡，本地控制台即状态入口 |
 | 6 | `_sendTypingActionSafely(...)` | 尝试发送 typing 状态 |
-| 7 | `_generateReplyOrNotify(request)` | 调用 `generateResponse(request)`；失败时记录并提示用户 |
-| 8 | `addRateLimit(userID)` | 仅生成成功后添加冷却 |
-| 9 | `dispatchGeneratedOutput(...)` | 根据 `autoMode` 分发回复及审核，根据记忆审核配置处理操作 |
+| 7 | `runRequest(request, capabilities=[...], taskID=taskID)` | 准备一次模型输入后进入操作循环；模型每输出一条发言、一个记忆操作或一个 reaction，循环就交给这里用 `makeSendingMessageCapability` / `makeSubmittingMemoryCapability` / `makeReactionCapability` 构造的三个能力：发言和记忆操作按 `autoMode` 直接送出或送审，reaction 直接生效，实际结果都交还模型 |
+| 8 | `_finalizeTaskStatusCards(...)` | 把状态卡改写为终态（结束原因、调用与操作统计，撤下停止按钮） |
+| 9 | `addRateLimit(userID)` 与收尾 | 模型至少成功响应过一次才添加冷却；正常结束时不再有动作（模型一个操作都没输出就结束的，只记一条日志）；没能正常完成时记日志，并由 `_notifyAbnormalEnd` 向触发方发一句固定说明，每个任务最多一句 |
+
+---
+
+## 工作上下文与执行记录
+
+每个 `runRequest()` 请求获得工作上下文（共享或独立，见下）并创建完整 UUID 任务，操作参数与结果保存到 `data/llm/llmContext.db`。启动初始化通过模块注册表安装存储实例，首个任务异步建表并整理上次运行遗留的状态；后续任务复用同一实例。实例由 `StateManager` 持有，数据库访问复用 `Database`。
+
+循环先保存 `executing` 操作，事务提交后才调用能力处理器。处理器交回结果后，循环先保留内存中的实际结果，再更新数据库，保存完成才处理下一条。例如消息已经成功发送、结果写入却失败时，任务报告存储故障，内存记录仍为 `done`，后续操作停止。
+
+写入故障使存储暂停接收新任务和新操作；在途结果仍可尝试保存。下一请求经过独立健康试写、提交成功后解除暂停，被拒绝的旧请求不会自动重跑。取消等待数据库事务完成，再保存任务中断状态；若取消发生在最终状态写入期间，则等待该终态提交后传播取消。
+
+操作参数和结果通过 `crypto.encryptText()` 加密，任务 ID、序号、状态和时间保留明文供定位。记忆操作从首次保存起仅留下 action、scope 与已有 memory ID，正文和结果回显留在当前任务内存及记忆系统中。图片、检索材料与配置不写入这份库。
+
+首次初始化时，`running` 任务转为 `interrupted`，`executing` 操作转为 `uncertain`，`submitted` 操作转为 `expired`，已完成结果保持原状。恢复处理更新记录状态，不会重新执行工具或恢复旧审核卡。
+
+`includeContext=True` 的请求使用聊天的共享上下文（原子获取或创建），其余请求各自新建独立上下文。同一上下文的任务经 `utils/llm/context/runtime.py` 的执行权串行：一次只跑一个任务，后来的在锁上排队。任务开始运行时登记到运行任务表（持有 `stopEvent`），ops 通过控制台或 Telegram 的 `llm tasks` 查看、`llm stop <taskID>` 按唯一前缀停止。停止只置位信号，不打断进行中的模型请求与操作；同时作废同上下文已排队未开始的请求（generation 递增，它们返回 `STOPPED` 且不留任务记录）。排队作废的请求没有调用过模型，不计入速率限制。
+
+获得执行权后，前序任务的持久化操作记录会渲染成 `<WORK_CONTEXT_HISTORY>` 扩展块注入模型输入（`ContextTier.LOW_TRUST`，容量上限 `LLM_CONTEXT_HISTORY_MAX_CHARS`，超限丢最旧）。块内格式与任务内 `<OPERATION_LOG>` 一致，内容经分隔符中和；记忆操作落盘时只剩定位字段，正文不会经此回流。历史读取失败不阻断任务：记 WARNING 后按无历史继续。
+
+审核后的批准、编辑与取消尚未写回操作记录。聊天按位置补新、审核分叉、compact、21 天清理和清空聊天时的联动清理仍待接入。（目标行为见[内部设计](internal/llm-message-action-loop.md)。）
 
 ---
 
@@ -344,57 +363,14 @@ _pendingTasks: dict[str, asyncio.Task]
 1. 收到消息，`appendPendingMessage()` 写入缓冲列表；达到 `LLM_PENDING_MSG_LIMIT` 时返回 `False` 并提示用户。
 2. 若已有旧 `asyncio.Task` 在跑，则执行 `task.cancel()` 取消旧的进程。
 3. 创建新的 `_runLLMPipeline` task，然后注册 `done_callback` 进行清理。
-4. 新任务等待 `LLM_DEBOUNCE_SECONDS` 后，通过 `popPendingMessages()` 取出批次并构造 `GenerationRequest`。
+4. 新任务等待 `LLM_DEBOUNCE_SECONDS` 后，通过 `popPendingMessages()` 取出批次并构造 `TaskRequest`。
 
 ### 消息合并规则
 
-- `GenerationRequest.userMessage` 按顺序渲染批次正文；每条消息的引用与正文保持配对。
+- `TaskRequest.userMessage` 按顺序渲染批次正文；每条消息的引用与正文保持配对。
 - 任一消息启用上下文，或 one-shot 标记生效，整批启用记忆和历史。
-- 图片、扩展上下文块及 memory turns 按原顺序汇总；URL 意图只由当前正文组成，候选文本还包含引用正文。
-- 展示文本由同一请求独立派生；重试复用原始请求和抓取结果。
-
----
-
-## URL 读取集成
-
-位置：`utils/llm/urlReader.py`
-
-### 同时满足三条才会抓取
-
-1. 网页读取总开关 `urlReadEnabled == True`；
-2. `hasURLReadIntent(urlIntentText)` 返回 True，即识别到解析、总结类需求；
-3. `extractURLs(urlCandidateText)` 非空，即成功提取到有效链接。
-
-### 意图判断使用保守策略
-
-- 显式标记 `#url` / `#readurl` 直接触发。
-- 否定词压制：否定词（`不要 / 别 / do not / don't` 等）只压制其邻近窗口内的第一个意图词——「不要总结」被拦，但「不要只总结，帮我分析」里「分析」未被压制，整体仍触发。
-- 匹配到关键词 `读 / 看 / 总结 / 分析 / 翻译 / summarize / explain` 等，判定为有需求。
-
-意图词和否定词列表以 `utils/llm/urlIntent.py` 为准。
-
-### 上下文注入位置
-
-由 `buildConversationContext()` 将结果作为 `<URL>` block 注入到 `<RETRIEVED_CONTEXT>` 内，按 tier 排序后，与 Memory/History 同级。
-
-### 审核重试复用逻辑
-
-`urlContexts` 会保存进审核项；retry 时**复用已抓取内容**，不重新联网。避免：
-
-- 点击 retry 产生新的网络请求；
-- 网页内容在审核前后变化导致语义漂移。
-
-### 空生成兜底
-
-retry 按钮 / `:fb` 补充反馈成功返回但 `reply` 为空串时（思考模型经中转可能思考吃光 `max_tokens` 预算，provider 层的截断提额重试也救不回时发生）：
-
-- **不写回空 reply 到 `bot_data`**——旧回复保留，管理员可直接点「✅ 发送」发旧版或再试一次；
-- 卡片恢复为旧 reply + `⚠️ 重新生成为空喵，请再试一次` 后缀（`:fb` 的消息本身仍删除，标签已消费）；
-- 记 WARNING 日志（`LLM 审核重试生成为空` / `LLM 补充反馈重试生成为空`）。
-
-与首生成路径的空输出检测（`dispatchGeneratedOutput` 的 🤔 reaction + return）同语义但表现不同——retry/`:fb` 从既有审核卡触发，没有可挂 reaction 的用户消息，改为卡片内提示。
-
-provider 层的截断提额重试（三个 provider 同款）则在**更早一层**拦截同类问题：响应被截断且无文本块时（Anthropic: `stop_reason=max_tokens` 仅 thinking block / openai: `finish_reason=length` 且 content 空 / gemini: `text=None`），提升 `max_tokens`（×2，封顶 `LLM_MAX_TOKENS_HARD_CAP`）原样重试一次；仍截断则抛错走错误提示路径。OpenAI 侧仅 `length`+空 触发——`stop`+空可能是模型有意空回，交给上层空检测处理。
+- 图片、扩展上下文块及 memory turns 按原顺序汇总。
+- 展示文本由同一请求独立派生；重试复用原始请求。
 
 ---
 
@@ -421,15 +397,19 @@ provider 层的截断提额重试（三个 provider 同款）则在**更早一�
 
 ## 回复分发（`autoMode`）
 
-这块是生成完文本之后，决定消息直接发给用户、还是丢给管理员审核的分支逻辑，放在 `utils/llm/review.py` 的 `dispatchTextReply` 里面（TG 发送经回调注入，handler 侧组装闭包）。三种模式分开设计各有适配场景，混在一起反而会把逻辑搅乱。
+模型每输出一条发言（`message` 操作），就由这块决定它直接发给用户、还是丢给管理员审核。分支逻辑放在 `utils/llm/capability/message.py` 的 `deliverMessage` 里面，发送、发审核卡、存审核项都由它直接用 `bot` 和 `bot_data` 完成。三种模式分开设计各有适配场景，混在一起反而会把逻辑搅乱。
 
 | `autoMode` | 行为 |
 |------------|------|
 | `on` | 调用 `sendLLMReply` 直接发送，内部会自动把 Markdown 转成 Telegram 能识别的 HTML 格式 |
-| `off` | 不会直接下发用户，而向每个有 `Permission.LLM` 的管理员发 Telegram 审核消息（sendReview 回调）；同时给触发的那条消息挂上👀 reaction |
-| `console` | 入队 `addReviewItem(...)`（review.py 队列 item 契约），不往 Telegram 发审核卡片，转存入控制台的审核队列，适合管理员常驻终端离线复核内容 |
+| `off` | 不会直接下发用户，而向每个有 `Permission.LLM` 的管理员发 Telegram 审核消息（`_sendReviewCard`，审核项同时存进 `bot_data`）；同时给触发的那条消息挂上👀 reaction |
+| `console` | 入队 `addReviewItem(...)`（`review/items.py` 的队列 item 契约），不往 Telegram 发审核卡片，转存入控制台的审核队列，适合管理员常驻终端离线复核内容 |
 
-有个兜底的细节：要是系统里没配置任何管理员，off 和 console 模式不会一点反应都没有。客户端会主动在聊天窗口提示管理员权限配置有缺位，免得用户发完的消息彻底石沉大海……
+有个兜底的细节：三种模式都要求至少有一位带 `Permission.LLM` 的管理员。一位都没有时，`_runLLMPipeline` 在调用模型之前就会在聊天窗口提示管理员配置有缺位，然后结束这次任务，免得用户发完的消息彻底石沉大海……
+
+每条发言送出之后，实际结果会交还给模型：`on` 模式发送成功记为已完成，`off` / `console` 记为已送审（批准前不会到达对方）。送出时被 Telegram 明确拒绝（`BadRequest` / `Forbidden`）记为失败，其他网络错误记为结果不确定。只有 `on` 模式下的连接类错误会等 2 秒重发一次——超时不重发，因为请求可能已经到达 Telegram；审核卡也不重发，因为可能已经有管理员收到。
+
+模型还可以输出 `reaction` 操作，给触发的那条消息加一个 emoji（`utils/llm/capability/reaction.py` 的 `sendReaction`）。它不走上面的三态：三种模式下都直接生效，加上之后记进聊天历史。目标固定是触发的那条消息，emoji 只能从 Telegram 允许 bot 使用的那一组里选。`set_message_reaction` 每次都会替换 bot 在这条消息上原有的 reaction，所以 `off` / `console` 模式下它和送审的👀谁后加就留谁。
 
 ### Markdown → HTML 转换
 
@@ -456,6 +436,18 @@ LLM 输出习惯用 Markdown 排版，但 Telegram 原生只支持一小部分�
 
 而且，如果 Telegram 返回 "can't parse entities" 错误，会自动丢弃富文本格式、改用纯文本重新发送。同时在日志里记录一条 `Warning` 项方便事后排查。
 
+### 空生成兜底
+
+retry 按钮 / `:fb` 补充反馈成功返回但 `reply` 为空串时（重试用的 `collectOutput` 只收集发言，模型这次一条 `message` 操作都没有输出，合并出来的回复就是空的）：
+
+- **不写回空 reply 到 `bot_data`**——旧回复保留，管理员可直接点「✅ 发送」发旧版或再试一次；
+- 卡片恢复为旧 reply + `⚠️ 重新生成是空的喵，再试一次吧` 后缀（`:fb` 的消息本身仍删除，标签已消费）；
+- 记 WARNING 日志（`LLM 审核重试生成为空` / `LLM 补充反馈重试生成为空`）。
+
+首次生成路径上，空的 `message` 操作过不了校验，会连同原因退回给模型；模型一个操作都不输出就结束时，只记一条任务完成日志（无操作时附原文），不提示触发方。
+
+provider 层的截断提额重试（三个 provider 同款）则在**更早一层**拦截输出被截断的问题：响应被截断且无文本块时（Anthropic: `stop_reason=max_tokens` 仅 thinking block / openai: `finish_reason=length` 且 content 空 / gemini: `text=None`），提升 `max_tokens`（×2，封顶 `LLM_MAX_TOKENS_HARD_CAP`）原样重试一次；仍截断则抛错走错误提示路径。OpenAI 侧仅 `length`+空 触发——`stop`+空可能是模型有意空回，交给操作循环处理：输出里找不到操作块，这一批按格式不符退回给模型。
+
 ---
 
 ## 上下文组织
@@ -468,7 +460,7 @@ LLM 输出习惯用 Markdown 排版，但 Telegram 原生只支持一小部分�
 
 ```
 [核心任务]
-你需要回答 <CURRENT_USER_MESSAGE> 块中的用户消息。
+你需要回应 <CURRENT_USER_MESSAGE> 块中的用户消息。
 该消息将在下方出现。
 
 <RETRIEVED_CONTEXT>
@@ -504,11 +496,12 @@ LLM 输出习惯用 Markdown 排版，但 Telegram 原生只支持一小部分�
 用户当前消息：
 "你喜欢什么编程语言？"
 
-请回答用户的消息。在回答时：
+请回应用户的消息。在回应时：
 - 优先参考 <RETRIEVED_CONTEXT> 中标注为 [来源：XXX] 的信息
-- 如果上下文中有与用户消息直接相关的内容，请在回答中体现
+- 如果上下文中有与用户消息直接相关的内容，请在回应中体现
 - 保持你的人设和说话风格
-- 给出针对性的回复，而不是通用回复
+- 给出针对性的回应，而不是通用回复
+- 按系统说明的操作协议输出，要对用户说的话写在 message 操作里
 
 上下文已按相关性排序，越靠前的越相关。
 </TASK_SYNTHESIS>
@@ -517,14 +510,14 @@ LLM 输出习惯用 Markdown 排版，但 Telegram 原生只支持一小部分�
 ### 每一块的设计考量
 
 1. **块的顺序是固定的三层结构（Query Reinforcement）**：
-   - **层 1**：任务说明（告知 LLM 需要回答的是下方的 `<CURRENT_USER_MESSAGE>`）
-   - **层 2**：`<RETRIEVED_CONTEXT>` 检索上下文（按 ContextTier 排序：知识库 → 长期记忆 / 对话历史 / URL 内容）
+   - **层 1**：任务说明（告知 LLM 需要回应的是下方的 `<CURRENT_USER_MESSAGE>`）
+   - **层 2**：`<RETRIEVED_CONTEXT>` 检索上下文（按 ContextTier 排序：知识库 → 长期记忆 / 对话历史）
    - **层 3**：`<CURRENT_USER_MESSAGE>` 当前用户消息 + `<TASK_SYNTHESIS>` 合成指令
 
-   这种结构通过前置任务说明强化指令，让模型在阅读上下文前就明确”最终要回答的是用户消息”，同时把用户消息放在上下文之后、紧邻合成指令，形成”提醒 → 上下文 → 任务 → 再次强化”的注意力引导，大幅减少”看了参考资料忘了用户提问”的情况。详见 [docs/llm-context-assembly.md](llm-context-assembly.md)。
+   这种结构通过前置任务说明强化指令，让模型在阅读上下文前就明确”最终要回应的是用户消息”，同时把用户消息放在上下文之后、紧邻合成指令，形成”提醒 → 上下文 → 任务 → 再次强化”的注意力引导，大幅减少”看了参考资料忘了用户提问”的情况。详见 [docs/llm-context-assembly.md](llm-context-assembly.md)。
 
 2. 前置统一提示强化指令。单独分出「核心任务」一段前置文字 + `<TASK_SYNTHESIS>` 收尾合成指令，不用每个信息块都重复提醒模型优先级，精简 token 占用。
-3. 区分独立标签块。知识库、记忆、历史、网页分开包裹专属标记，块外配 `[来源：XXX]` 标注行说明区块作用，模型能清晰区分不同信息来源，不会混为一谈。
+3. 区分独立标签块。知识库、记忆、历史分开包裹专属标记，块外配 `[来源：XXX]` 标注行说明区块作用，模型能清晰区分不同信息来源，不会混为一谈。
 4. 记忆携带定位 ID。每条记忆的头部括号内携带 `id=`、`src=` 与 `mode=` 字段（如 `(global:global, w=0, id=42, src=manual, mode=contextual)`），后面 LLM 发起记忆增删改操作时，能精准定位目标条目，不用模糊匹配文本内容。
 
 ### 实现位置
@@ -537,8 +530,8 @@ LLM 输出习惯用 Markdown 排版，但 Telegram 原生只支持一小部分�
 ### 维护注意事项
 
 - **块顺序不可随意调整**：不建议调换各个信息块的前后排序，打乱会直接影响模型输出准确度；
-- **块标记不可合并**：`<UNTRUSTED_MEMORY>` / `<TRUSTED_KNOWLEDGE>` / `<UNTRUSTED_URL_CONTENT>` 语义不同，不能统一成单一 `<CONTEXT>` 标签，模型没法区分信息可信度；
-- **记忆 id 字段必须保留**：在每条记忆头部的括号里（`id=` 字段），`<MEMORY_ACTION>` 指令依赖它来修改记忆
+- **块标记不可合并**：`<UNTRUSTED_MEMORY>` / `<TRUSTED_KNOWLEDGE>` / `<UNTRUSTED_HISTORY>` 语义不同，不能统一成单一 `<CONTEXT>` 标签，模型没法区分信息可信度；
+- **记忆 id 字段必须保留**：在每条记忆头部的括号里（`id=` 字段），`memory_action` 操作靠它（`memory_id` 字段）指定要修改的记忆
 - **`[来源：…]` 标注行与块首低信任提示不可删除**：它们提供块含义与信任度说明，删掉会让 LLM 失去上下文类型信息
 
 ### 记忆检索
@@ -548,7 +541,7 @@ LLM 输出习惯用 Markdown 排版，但 Telegram 原生只支持一小部分�
 
 ### memory 查询输入与历史复用
 
-`MemoryTurn` 保存一条消息的 `currentText`、未截断 `replyText` 及双方发送者；展示给管理员的 `replyLine` 仍可截断，两者不能互相替代。多条防抖消息聚合为 `MemoryQuery.turns`，并按原顺序保留引用配对。`MemoryQuery.history` 与 `feedbackText` 只在需要时加入，图片 base64、URL 抓取结果和工具结果不进入 memory 查询。
+`MemoryTurn` 保存一条消息的 `currentText`、未截断 `replyText` 及双方发送者；展示给管理员的 `replyLine` 仍可截断，两者不能互相替代。多条防抖消息聚合为 `MemoryQuery.turns`，并按原顺序保留引用配对。`MemoryQuery.history` 与 `feedbackText` 只在需要时加入，图片 base64 和工具结果不进入 memory 查询。
 
 在 `includeContext=True` 时，`buildConversationContext()` 只调用一次 `loadHistory()`；同一份已加载列表同时供历史块和 memory 的短历史查询使用。memory 查询会在这份列表内过滤 reaction、时间窗外/时间异常和与本轮 current/reply 完全重复的文本，再取末尾窗口，不为凑条数再次读库。`includeContext=False` 不读历史、不读 memory、不启动查询编码。
 
@@ -558,25 +551,24 @@ LLM 输出习惯用 Markdown 排版，但 Telegram 原生只支持一小部分�
 
 `addMemory()`、`updateMemory()`、`deleteMemory()` 统一通过 database CRUD 提交成功后通知当前 `MemoryRuntime`。运行时按 ID 合并待办，异步重读最新记录并增量编码；正文、tags 或 hint 变化会使旧指纹失效，priority/mode-only 更新不重复编码，删除/禁用不会被迟到矩阵复活。运行时不存在时，CRUD 仍正常完成，下一次对账或查询可恢复索引，不需要离线扩展脚本。
 
-管理入口包括 `/llm memory add|edit|list|del|ui`、`/llm memory retrieval legacy|hybrid` 和 `/llm memory status`。`status` 只读取模式、校准原因、条目计数、向量覆盖率、队列、容量饱和标记和最近降级原因，不创建 encoder；请求 diagnostics 另含 `degradedReasons`、`channelDiagnostics` 与 `semanticCache`，均不含正文。`-hint` 是可选的短检索说明，清空必须显式使用 `-clearhint`。说明不进入最终 memory prompt、日志或普通明文导出。
+管理入口是**控制台**命令 `llm memory add|edit|list|del|ui`、`llm memory retrieval legacy|hybrid` 和 `llm memory status`（Telegram 端只有 `/llm memory -on|-off` 开关）。`status` 只读取模式、校准原因、条目计数、向量覆盖率、队列、容量饱和标记和最近降级原因，不创建 encoder；请求 diagnostics 另含 `degradedReasons`、`channelDiagnostics` 与 `semanticCache`，均不含正文。`-hint` 是可选的短检索说明，清空必须显式使用 `-clearhint`。说明不进入最终 memory prompt、日志或普通明文导出。
 
 ---
 
 ## 记忆操作分发（`memoryAutoApprove`）
 
-LLM 在回复里夹带 `<MEMORY_ACTION>` 标签、想要新增 / 修改 / 删除记忆时，会走到 `utils/llm/review.py` 的 `dispatchMemoryActions` 做分发处理，区分自动通过和人工审核两条分支。
+LLM 输出 `memory_action` 操作、想要新增 / 修改 / 删除记忆时，操作先经 `utils/llm/memory/action.py` 的 `validateAction` 校验，通过后走到 `utils/llm/capability/memory.py` 的 `submitMemoryAction` 做分发处理，区分自动通过和人工审核两条分支。这项能力只在带聊天上下文（`includeContext=True`）的任务里提供给模型。
 
-> 下表描述的是**首次生成路径**（由 `dispatchGeneratedOutput` 调用，在 `respectAutoApprove=True` 的情况下）。retry / `:fb` 补充反馈路径经 `_makeTelegramDispatcher` 闭包通过 `respectAutoApprove=False`——此处是**有意不读 `memoryAutoApprove` 的，产出的记忆操作始终需要审核**，因为管理员得看过新回复才能定夺。
+> 下表描述的是**首次生成路径**（`_runLLMPipeline` 里用 `makeSubmittingMemoryCapability` 构造的记忆能力调用，在 `respectAutoApprove=True` 的情况下）。retry / `:fb` 补充反馈路径经 `_makeTelegramDispatcher` 闭包通过 `respectAutoApprove=False`——此处是**有意不读 `memoryAutoApprove` 的，产出的记忆操作始终需要审核**，因为管理员得看过新回复才能定夺。
 
 | 条件 | 行为 |
 |------|------|
-| `memoryAutoApprove == True` 且操作是普通 `global + contextual` | `executeAction(...)` 立即执行，无需管理员插手 |
+| `memoryAutoApprove == True` 且操作是普通 `global + contextual` | `executeAction(...)` 立即执行，无需管理员插手；执行失败时不丢弃，转入下方的人工审核分支 |
 | `memoryAutoApprove == True` 且操作是 `chat/user`、涉及 pinned 或目标状态不明确 | 不自动执行，仍进入下方 console 或 Telegram 人工审核分支 |
 | `memoryAutoApprove == False` 且 `autoMode == "console"` | 推入控制台审核队列，等管理员手动确认 |
 | `memoryAutoApprove == False` 且非 console | 给管理员推送 Telegram 记忆审核卡片 |
-| 无 ops 且非 auto-approve | 静默丢弃本次记忆操作，仅打印 `Warning` 日志 |
 
-记忆操作属于后台行为；没有可用审核入口时会记录警告并丢弃操作，不影响文字回复。
+分发的去向会作为操作结果交还给模型：自动执行成功记为已完成，进入人工审核记为已送审（批准前不会生效）。没有审核人时 `submitMemoryAction` 会记一条 WARNING、不提交操作，模型看到的结果是失败；不过 `_runLLMPipeline` 在调用模型之前就已经拦下没有管理员的情况，正常流程走不到这一步。
 
 ---
 
@@ -584,22 +576,16 @@ LLM 在回复里夹带 `<MEMORY_ACTION>` 标签、想要新增 / 修改 / 删除
 
 以下输入边界影响安全或行为，修改时应保持一致：
 
-1. URL intent vs candidate 分离
-> `urlIntentText` 只包含当前批次正文；`urlCandidateText` 还包含引用文本。引用只能提供链接，不能表达抓取意图。
-
-2. reply-to 只贡献 URL 候选，只提取链接，不生成读取意图
-> 回复里的文字再怎么写"帮我看看这个"，都不会被判定为读取指令，仅用来捞里面的 URL，意图判定权限只留给用户本人当期消息。
-
-3. 群聊不扩大触发面
+1. 群聊不扩大触发面
 > 只保留 @提及、指定关键词两种唤醒方式，不开放带问号或带链接就自动触发的这类宽松规则，避免群内大量无关消息频繁调用 LLM，浪费资源不说，还会稀释上下文。
 
-4. 速率限制只在成功后计入
-> 网络超时、参数错误、接口报错全部不计入冷却，用户遇到故障可以立刻重试，不会平白占用限流额度，也不会无限冷却……
+2. 速率限制只在模型成功响应过之后计入
+> 模型一次都没有成功响应时（输入准备出错，或第一次请求就遇到网络超时、接口报错）不计入冷却，用户遇到故障可以立刻重试，不会平白占用限流额度，也不会无限冷却……
 
-5. 后台任务 `_runLLMPipeline` 必须重新抛出 `CancelledError`
+3. 后台任务 `_runLLMPipeline` 必须重新抛出 `CancelledError`
 > 多条消息连续刷屏会不断新建、取消旧防抖任务，不把取消异常上抛就会导致新旧任务互相阻塞，消息聚合逻辑彻底乱掉。
 
-6. 审核缓存 key 格式不做统一
+4. 审核缓存 key 格式不做统一
 > 客户端中有：
 > ```
 > llm_review_{chatID}_{reviewMsgID}         # 主 reply review
@@ -631,10 +617,10 @@ def register():
 
 **group=2** 是关键：
 - group 0: 命令、shutdown mention dispatcher
-- group 1: AFC 意图检测（独占，先于 LLM）
+- group 1: 留给需要先于 LLM 运行、向 bot_data 推送层写入扩展上下文的 handler（目前没有内置的）
 - group 2: LLM 自动回复（本 handler）
 
-要是把 LLM handler 挪去同组或是更早的序号，读取时机就会乱掉，工具数据还没写入就被消费，调用直接失效。group 0 的处理器还能通过 `ApplicationHandlerStop` 直接截断整条消息流程，一旦触发，后面 group 全都不会再执行（详见 `telegram-handlers-group.md`）。
+要是把 LLM handler 挪去同组或是更早的序号，读取时机就会乱掉——扩展上下文还没写入，这条消息就已经进入生成流程了。group 0 的处理器还能通过 `ApplicationHandlerStop` 直接截断整条消息流程，一旦触发，后面 group 全都不会再执行（详见 `telegram-handlers-group.md`）。
 
 ---
 
@@ -651,13 +637,11 @@ def register():
 /llm trigger mention|keyword 群聊触发模式
 /llm keyword add|del <词>    触发关键词
 /llm memory -on | -off       长期记忆
-/llm memory add ...           新增记忆（可选 -mode / -hint）
-/llm memory edit ...          编辑记忆（可选 -mode / -hint / -clearhint）
-/llm memory list              列出记忆及 mode/hint
-/llm memory retrieval legacy|hybrid
-/llm memory status            检索运行时诊断（只读）
-/llm url -on | -off          URL 读取
+/llm tasks                    列出运行中的 LLM 任务
+/llm stop <taskID>            停止一个运行中的任务（支持唯一前缀）
 ```
+
+记忆条目的增删改查走**控制台**命令（`llm memory add | edit | list | retrieval legacy|hybrid | status`，见 `utils/command/llm/memoryCmd.py`），不在 Telegram 端：`retrieval hybrid` 只切换运行时配置，不安装模型，默认保持 `legacy`；`status` 只读地输出模式、校准原因、条目计数、向量覆盖率与容量饱和标记，不输出正文或 hint，也不会因为查看状态而启动编码器。
 
 记忆管理命令仍受现有管理员权限保护。`retrieval hybrid` 只切换运行时配置，不安装模型；默认保持 `legacy`。`status` 不输出正文或 hint，也不会因为查看状态而启动编码器。
 
@@ -670,7 +654,6 @@ def register():
 - **hybrid 尚未校准**：正式 fixture 扩充后，旧 threshold/holdout 报告已失效；当前 `retrievalCalibration.json` 的数据集散列与三个通道阈值为空，显式切换 hybrid 时可能只有 pinned 或严格已启用通道结果。这不是 legacy 的隐式回退，也不是语义质量通过的证明。需重新完成脱敏 holdout、目标机资源和受控人工回复验收后再启用。
 - **语义索引是进程内缓存**：重启后需要后台重新对账/增量建立，未覆盖的记录仍可参加词面通道；超过缓存容量时不会把缓存覆盖率伪装成全量语义库。
 - `handleTelegramErrors` 不保护 `_runLLMPipeline`。里面任何未 catch 的异常都会触发 asyncio 的 "Task exception was never retrieved" warning，需要依赖自身的 try/except。
-- URL reader 的意图判断是基于关键词的保守策略：不加意图词的"再试一次"类追问不会触发 URL 读取。必要时需要用户显式说"再读一次"或加 `#url` 标记。
 - 调试 bug 时，由于拆分后调用链较深，需要结合 `_runLLMPipeline` 的日志（`System` 标签）和 Telegram API 的报错一起看。
 
 ---
@@ -680,7 +663,7 @@ def register():
 修改 `handlers/llm.py`（及其下游 `utils/llm/` 模块）时建议遵守：
 
 1. **新增能力优先做成 helper**，且优先下沉 `utils/llm/` 对应域模块（handlers 层只留 PTB wiring），尽量不让 `handleLLMMessage` 或 `_runLLMPipeline` 再度膨胀。
-2. **尽量不破坏现有触发边界**（mention/keyword/URL intent 三层）。
+2. **尽量不破坏现有触发边界**（私聊 / mention / keyword）。
 3. **不合并 `autoMode` 的三种路径**，线上调试、Telegram 审核、控制台离线审查是三套完全独立的运维场景，它们对应真实的不同部署阶段。
-4. **保持消息批次数据可追踪**。防抖缓冲保存 `MessageInput`，批次派生数据集中由 `GenerationRequest` 提供；新增字段应有明确来源和用途。
+4. **保持消息批次数据可追踪**。防抖缓冲保存 `MessageInput`，批次派生数据集中由 `TaskRequest` 提供；新增字段应有明确来源和用途。
 5. **任何新增的外部 I/O（HTTP、DB）**都应该考虑是否要进 `_runLLMPipeline` 的后台阶段，同时记得注册到`ResourceManager`，程序退出时正常释放连接，不会残留占用进程的句柄。

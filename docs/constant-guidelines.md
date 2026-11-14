@@ -39,7 +39,7 @@
 
 **关键边界**：根 config 收「代码常量」（含业务旋钮）；模块 config 收「运行时 json 配置 + 模块 enum」。
 
-举个例子，`utils/llm/config.py` 的 `_DEFAULT_CONFIG` 里那些 `urlReadMaxUrls`、`knowledgeMaxResults` 是 ops 通过 `/llm` 命令实时调的（写进 `llmConfig.json`），它们留模块 config；而硬编码的代码常量（如 `LLM_URL_RETRY_BACKOFF_SECONDS=0.5`）进根 config——两者都关于 URL 读取，但一个是「可调旋钮」、一个是「代码常量」，归属不同。
+举个例子，`utils/llm/config.py` 的 `_DEFAULT_CONFIG` 里那些 `knowledgeMaxResults`、`knowledgeMinScore` 是 ops 通过 `/llm` 命令实时调的（写进 `llmConfig.json`），它们留模块 config；而硬编码的代码常量（如 `LLM_MEMORY_RETRIEVE_TOTAL=10`）进根 config——两者都在限定一次检索取回多少内容，但一个是「可调旋钮」、一个是「代码常量」，归属不同。
 
 ---
 
@@ -106,7 +106,7 @@
 
 ### 消除重复 vs re-export
 
-业务阈值进 config 后，原模块若 `from config import X` 仅为 re-export 给下游，是「间接依赖」。下游应直接 `from config import X`，不让中间模块当转发站。本次整理的 `LLM_MEMORY_MAX_ACTIONS` 就是这么清理的：原 `action.py` import 它仅为 re-export 给 `review.py` / `llm.py`，清理后两者直接从 config import，`action.py` 不再持有。
+业务阈值进 config 后，原模块若 `from config import X` 仅为 re-export 给下游，是「间接依赖」。下游应直接 `from config import X`，不让中间模块当转发站。`LLM_BATCH_MAX_OPERATIONS` 就是照这条写的：`utils/llm/operation/` 下的 `parser.py` 和 `prompt.py` 都要用它，两者各自直接从 config import，谁也不替对方转手。
 
 ### 内部实现常量不进 config
 
@@ -160,8 +160,7 @@
 | `_TOOL_TIMEOUT_SECONDS` | `afc/executor.py` 模块级 | `config.AFC_TOOL_TIMEOUT_SECONDS` | 业务可调（工具超时） |
 | SQLite `busy_timeout=5000` | `core/database.py` / `merge_data.py` 各硬编码 | 各自模块级 `_BUSY_TIMEOUT_MS` | 基础设施纯净 + script 自治，不 import config |
 | 截断 `[:100]` / `[:200]` / `[:300]` | 函数内 magic number（30+ 处） | 各模块级 `_LOG_CONTENT_LEN` / `_DISPLAY_LIMIT` 等 | 有语义的阈值，按用途命名 |
-| `_VALID_ACTIONS` / `MEMORY_ACTION_PATTERN` | `memory/action.py` 模块级 | 留原处 | 内部实现词汇（正则/集合），不进 config |
-| `LLM_MEMORY_MAX_ACTIONS` re-export 链 | action→review/llm 间接 | review/llm 直接 `from config` | 消除 re-export 间接依赖 |
+| `_VALID_ACTIONS` / `_VALID_SCOPE_TYPES` | `memory/action.py` 模块级 | 留原处 | 内部实现词汇（集合），不进 config |
 
 ---
 

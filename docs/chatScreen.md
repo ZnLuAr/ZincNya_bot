@@ -724,7 +724,8 @@ if stripped == ":help":
 | `utils/core/stateManager.py` | 全局状态管理(interactiveMode / interactiveChatID / messageQueue) |
 | `utils/command/llm/review/chatScreenReview.py` | LLM 审核命令处理(`handleChatScreenReviewCommand` 等) |
 | `utils/llm/state.py` | 审核队列容器(`getReviewQueue`)、防抖缓冲 |
-| `utils/llm/review.py` | 审核队列 item 契约(`peekReviewHint` / 入队操作)、审核动作 |
+| `utils/llm/review/items.py` | 审核队列 item 契约(`peekReviewHint` / 入队操作) |
+| `utils/llm/review/actions.py` | 审核动作(发送 / 重试 / 取消 / 编辑) |
 
 ---
 

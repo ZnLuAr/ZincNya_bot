@@ -2,7 +2,7 @@
 
 > 适用分支：`feat/llm-rag-dev`
 >
-> 最后更新：2026-07-10
+> 最后更新：2026-11-12
 >
 > Written by ZincNya~ ❤
 
@@ -183,7 +183,7 @@ knowledge/
 
 > **这块内容来自开发者维护的本地知识库，而不是用户输入。**
 
-像是 Memory、History、URL 都属于运行过程中得到的内容，其中可能包含用户消息，也可能包含网页内容，这样就存在提示词注入的可能了。所以统一都标记成 `UNTRUSTED_*`。
+像是 Memory、History 都属于运行过程中得到的内容，其中可能包含用户消息，这样就存在提示词注入的可能了。所以统一都标记成 `UNTRUSTED_*`。
 
 而相比之下，知识库每一条内容都是开发者明确编辑进去的，属于可信来源。也就是说，这里的 TRUSTED，只是在区分**来源可信**，而不是提升权限等级——不过**即使是高信任度内容，它也仍然不能凌驾于 system prompt 之上**。可以看见，整体的 prompt 结构就通过 Query Reinforcement（开头的"核心任务"声明）确立了优先级。
 
@@ -301,39 +301,40 @@ data/llm/
 Telegram update
   └─ handlers/llm.py: handleLLMMessage
        └─ _runLLMPipeline  (asyncio.create_task, 防抖后)
-            └─ utils/llm/client/_generate.py: generateReply
-                 └─ buildConversationContext(
-                        userMessage=...,
-                        includeContext=True/False,
-                        ...
-                    )
-                    ├─ buildKnowledgeContext(userMessage)        # ← 知识库入口（无条件）
-                    │     ├─ getKnowledgeEnabled()                # 总开关
-                    │     ├─ retrieveKnowledge(query, limit, minScore)  # ← 独立检索层
-                    │     │     ├─ tokenize(query)
-                    │     │     ├─ _loadAllEnabled()              # SELECT WHERE enabled=1
-                    │     │     ├─ _tokenCache 空 → _rebuildTokenCache(entries)
-                    │     │     ├─ 每条目算 BM25：
-                    │     │     │    score = bm25(q, tags) * 2.0
-                    │     │     │          + bm25(q, title) * 1.5
-                    │     │     │          + bm25(q, content) * 1.0
-                    │     │     │          + priority * 1.0
-                    │     │     ├─ filter score >= minScore
-                    │     │     └─ sort desc, top-N
-                    │     ├─ logSystemEvent("知识库检索", "召回 N 条：...")
-                    │     └─ buildKnowledgeContextBlock(entries)
-                    │           → "<KNOWLEDGE>  <!-- 开发者提供的背景知识 -->\n..."
-                    │
-                    └─ if includeContext:                          # memory / history 才受门控
-                          ├─ buildStructuredMemoryContext(...)    # <MEMORY>
-                          └─ buildHistoryContext(...)             # <HISTORY>
+            └─ utils/llm/task.py: runRequest
+                 └─ utils/llm/client/_generate.py: prepareModelInput  (每个任务只准备一次)
+                      └─ buildConversationContext(
+                             userMessage=...,
+                             includeContext=True/False,
+                             ...
+                         )
+                         ├─ buildKnowledgeContext(userMessage)        # ← 知识库入口（无条件）
+                         │     ├─ getKnowledgeEnabled()                # 总开关
+                         │     ├─ retrieveKnowledge(query, limit, minScore)  # ← 独立检索层
+                         │     │     ├─ tokenize(query)
+                         │     │     ├─ _loadAllEnabled()              # SELECT WHERE enabled=1
+                         │     │     ├─ _tokenCache 空 → _rebuildTokenCache(entries)
+                         │     │     ├─ 每条目算 BM25：
+                         │     │     │    score = bm25(q, tags) * 2.0
+                         │     │     │          + bm25(q, title) * 1.5
+                         │     │     │          + bm25(q, content) * 1.0
+                         │     │     │          + priority * 1.0
+                         │     │     ├─ filter score >= minScore
+                         │     │     └─ sort desc, top-N
+                         │     ├─ logSystemEvent("知识库检索", "召回 N 条：...")
+                         │     └─ buildKnowledgeContextBlock(entries)
+                         │           → "<KNOWLEDGE>  <!-- 开发者提供的背景知识 -->\n..."
+                         │
+                         └─ if includeContext:                          # memory / history 才受门控
+                               ├─ buildStructuredMemoryContext(...)    # <MEMORY>
+                               └─ buildHistoryContext(...)             # <HISTORY>
 ```
 
 最终拼出的 user content 形态（简化示意）：
 
 ```
 [核心任务]
-你需要回答 <CURRENT_USER_MESSAGE> 块中的用户消息。
+你需要回应 <CURRENT_USER_MESSAGE> 块中的用户消息。
 该消息将在下方出现。
 
 <RETRIEVED_CONTEXT>
@@ -355,11 +356,6 @@ Telegram update
 - [12:34:56] <User> 你会写代码吗？
 - [12:35:01] <ZincNya> 会啊，Python 和 Rust 都用...
 </UNTRUSTED_HISTORY>
-
-[来源：URL 内容]
-<UNTRUSTED_URL_CONTENT>
-...
-</UNTRUSTED_URL_CONTENT>
 </RETRIEVED_CONTEXT>
 
 <CURRENT_USER_MESSAGE>
@@ -370,11 +366,12 @@ Telegram update
 用户当前消息：
 "你喜欢什么编程语言？"
 
-请回答用户的消息。在回答时：
+请回应用户的消息。在回应时：
 - 优先参考 <RETRIEVED_CONTEXT> 中标注为 [来源：XXX] 的信息
-- 如果上下文中有与用户消息直接相关的内容，请在回答中体现
+- 如果上下文中有与用户消息直接相关的内容，请在回应中体现
 - 保持你的人设和说话风格
-- 给出针对性的回复，而不是通用回复
+- 给出针对性的回应，而不是通用回复
+- 按系统说明的操作协议输出，要对用户说的话写在 message 操作里
 
 上下文已按相关性排序，越靠前的越相关。
 </TASK_SYNTHESIS>
@@ -600,7 +597,6 @@ Category 加成帮助在相似 BM25 分数下优先召回与用户意图最匹�
 > |----|------|------|
 > | Memory | `<UNTRUSTED_MEMORY>` | 用户输入可能注入 |
 > | History | `<UNTRUSTED_HISTORY>` | 含用户消息 |
-> | URL | `<UNTRUSTED_URL_CONTENT>` | 抓自外网 |
 > | Knowledge | `<TRUSTED_KNOWLEDGE>` | 开发者编辑，Git 管理 |
 > | Current | `<CURRENT_USER_MESSAGE>` | 唯一应被服从的指令源 |
 > 
@@ -648,4 +644,4 @@ Category 加成帮助在相似 BM25 分数下优先召回与用户意图最匹�
 - 上下文注入由 `utils/llm/contextBuilder.py:buildKnowledgeContext` 统一调度；详见 [docs/llm-memory.md](llm-memory.md) 中"上下文注入格式"小节。
 - 启动钩子由 `utils/core/appLifecycle.py:initializeApp` 串联，与 memory / chatHistory / todos 数据库初始化并列。
 - 命令分发遵循项目通用约定：`utils/command/llm/knowledgeCmd.py:_handleKnowledgeCommand`，由 `/llm knowledge ...` console 入口路由。
-- 配置项 `knowledgeEnabled` / `knowledgeMaxResults` / `knowledgeMinScore` 复用 `utils/llm/config.py` 的 `_setConfig` 加锁读改写机制，和 memory / URL / 模型配置同模式。
+- 配置项 `knowledgeEnabled` / `knowledgeMaxResults` / `knowledgeMinScore` 复用 `utils/llm/config.py` 的 `_setConfig` 加锁读改写机制，和 memory / 模型配置同模式。
