@@ -459,6 +459,15 @@ async def test_runRequestCancellationFinishesStoredTask(modelEnv, contextStore, 
         assert (await contextStore.readRecords(rows[0]["contextID"]))[0]["status"] == "uncertain"
 
 
+async def test_runRequestUsesGivenTaskIDAndGeneratesWithout(modelEnv, contextStore):
+    """入口预生成的 taskID 直接用于本次执行；审核重试不传参数，自动拿到新 ID。"""
+    first = await runRequest(_request(), capabilities=[], taskID="preset-task-id")
+    second = await runRequest(_request(), capabilities=[])
+
+    assert first.taskID == "preset-task-id"
+    assert second.taskID and second.taskID != "preset-task-id"
+
+
 async def test_runRequestSharedContextReusedForIncludeContext(modelEnv, contextStore):
     """includeContext=True 的请求共享聊天的当前上下文；False 的请求各自新建。"""
     sharedFirst = await runRequest(_request(includeContext=True), capabilities=[])
@@ -474,6 +483,12 @@ async def test_runRequestSharedContextReusedForIncludeContext(modelEnv, contextS
     # 独立上下文不建执行门，只有共享上下文留下门条目
     from utils.llm.context import runtime
     assert set(runtime._contextGates) == {sharedFirst.contextID}
+
+    # 每个任务开始时记一条 INFO，标明共享还是独立上下文
+    starts = [logged.args[1] for logged in modelEnv.log.await_args_list if logged.args[0] == "LLM 任务开始"]
+    assert len(starts) == 3
+    assert sum("共享上下文" in line for line in starts) == 2
+    assert sum("独立上下文" in line for line in starts) == 1
 
 
 async def test_runRequestSerializesSharedContext(modelEnv, contextStore):
@@ -617,7 +632,8 @@ async def test_collect_output_collects_messages_and_memory_actions(modelEnv):
     assert (action.action, action.scopeType, action.content, action.priority) == (
         "add", "global", "记住这件事", 2,
     )
-    modelEnv.log.assert_not_awaited()
+    # 正常路径只允许「任务开始」这类 INFO 日志，不允许出现异常事件
+    assert all(call.args[2] == LogLevel.INFO for call in modelEnv.log.await_args_list)
 
 
 async def test_collect_output_reports_collected_operations_as_submitted(modelEnv):
@@ -726,8 +742,12 @@ async def test_collect_output_returns_collected_content_when_limit_reached(model
     assert result.reply == "先说一句"
     assert [action.content for action in result.memoryActions] == ["记住这件事"]
     assert len(modelEnv.requests) == LLM_TASK_MAX_MODEL_CALLS
-    modelEnv.log.assert_awaited_once()
-    event, detail, level = modelEnv.log.await_args.args
+    unfinishedLogs = [
+        call for call in modelEnv.log.await_args_list
+        if call.args[0].endswith("未正常完成")
+    ]
+    assert len(unfinishedLogs) == 1
+    event, detail, level = unfinishedLogs[0].args
     assert event == "LLM feedback retry 任务未正常完成"
     assert "chatID=100" in detail
     assert "status=limitReached" in detail

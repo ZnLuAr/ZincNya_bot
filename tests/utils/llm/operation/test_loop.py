@@ -77,9 +77,9 @@ def _result(status=OperationStatus.DONE, modelText="") -> OperationResult:
     return OperationResult(status=status, modelText=modelText)
 
 
-def _record(index, name="echo", args=None, status=OperationStatus.DONE, modelText="") -> OperationRecord:
+def _record(index, name="echo", args=None, status=OperationStatus.DONE, modelText="", modelCall=1) -> OperationRecord:
     return OperationRecord(
-        operation=Operation(index=index, name=name, args=args or {}),
+        operation=Operation(index=index, name=name, args=args or {}, modelCall=modelCall),
         result=_result(status, modelText),
     )
 
@@ -208,7 +208,7 @@ async def test_runTaskGivesTrustedTaskToCapability():
     operation, handledTask = capability.handled[0]
     # 参数里没有 op；任务信息是入口给的那一份，不从模型输出里取
     assert args == {"v": "a", "chatID": "模型自报的 ID"}
-    assert operation == Operation(index=1, name="echo", args=args)
+    assert operation == Operation(index=1, name="echo", args=args, modelCall=1)
     assert validatedTask is task
     assert handledTask is task
     assert handledTask.chatID == "100"
@@ -522,10 +522,70 @@ async def test_runTaskLogsRejectedBatch(mockLog):
     event, details, level = rejectedCalls[0].args
     assert level == LogLevel.WARNING
     assert "task=t1" in details
-    assert "第 1 次调用" in details
+    assert "第 1/16 次调用被拒" in details
+    assert "整批未执行，继续下一次调用" in details
     # 日志里的原因有长度上限，模型拿到的是完整原因
     assert "长" * 200 not in details
     assert "长" * 500 in model.appendices[1]
+
+
+async def test_runTaskTagsOperationsWithModelCall():
+    """批内操作带着它出自第几次模型调用，供审核卡展示进度。"""
+    capability = _FakeCapability()
+    model = _FakeModel(
+        _batch(_op(v="a"), _op(v="b"), end=False),
+        _batch(_op(v="c")),
+    )
+
+    outcome = await runTask(task=_task(), capabilities=[capability.build()], callModel=model)
+
+    assert [record.operation.modelCall for record in outcome.records] == [1, 1, 2]
+
+
+async def test_runTaskLogsModelCallFailure(mockLog):
+    """模型请求失败记 ERROR，带轮次进度与终止后果。"""
+    model = _FakeModel(TimeoutError("请求超时"))
+
+    outcome = await runTask(task=_task(), capabilities=[], callModel=model)
+
+    assert outcome.status == TaskStatus.FAILED
+    failLogs = [c for c in mockLog.await_args_list if c.args[0] == "LLM 模型请求失败"]
+    assert len(failLogs) == 1
+    assert "task=t1" in failLogs[0].args[1]
+    assert "第 1/16 次调用失败" in failLogs[0].args[1]
+    assert "任务终止" in failLogs[0].args[1]
+    assert failLogs[0].args[2] == LogLevel.ERROR
+
+
+async def test_runTaskLogsLimitReached(mockLog):
+    """调用上限耗尽记 WARNING，带上限次数与最后一批未执行的原因。"""
+    capability = _FakeCapability(validate=_validateByValue({"a": "拒绝"}))
+    model = _FakeModel(_batch(_op(v="a"), end=False))
+
+    outcome = await runTask(task=_task(), capabilities=[capability.build()], callModel=model)
+
+    assert outcome.status == TaskStatus.LIMIT_REACHED
+    limitLogs = [c for c in mockLog.await_args_list if c.args[0] == "LLM 任务达到调用上限"]
+    assert len(limitLogs) == 1
+    assert f"上限（{LLM_TASK_MAX_MODEL_CALLS} 次）" in limitLogs[0].args[1]
+    assert "最后一次输出整批没有执行" in limitLogs[0].args[1]
+    assert limitLogs[0].args[2] == LogLevel.WARNING
+
+
+async def test_runTaskLogsStopBeforeAnyCall(mockLog):
+    """开始前就收到停止信号：记停止位置与进度，不再调用模型。"""
+    task = _task()
+    task.stopEvent.set()
+    model = _FakeModel(_EMPTY_END)
+
+    outcome = await runTask(task=task, capabilities=[], callModel=model)
+
+    assert outcome.status == TaskStatus.STOPPED
+    assert model.callCount == 0
+    stopLogs = [c for c in mockLog.await_args_list if c.args[0] == "LLM 任务被停止"]
+    assert len(stopLogs) == 1
+    assert "已调用 0/16 次" in stopLogs[0].args[1]
+    assert "下一次调用模型前收到停止信号" in stopLogs[0].args[1]
 
 
 

@@ -62,6 +62,7 @@ class Operation:
     index: int
     name: str
     args: dict
+    modelCall: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -34,6 +34,7 @@ async def runRequest(
     *,
     capabilities: list[Capability],
     feedback: str = "",
+    taskID: str = "",
 ) -> TaskOutcome:
     """
     为一个请求运行操作循环。
@@ -42,6 +43,9 @@ async def runRequest(
         capabilities: 调用方构造的能力（发言、记忆操作）；init 时登记的外部能力
                       （如 AFC 工具）由这里追加
         feedback: 本次生成的补充信息，拼入模型输入和记忆查询，原请求保持不变
+        taskID: 本次执行使用的任务 ID，留空则生成。它是执行的属性而不是请求的
+                属性——状态卡要在任务开始前投递，入口预生成后传入；审核重试
+                复用原 request 时不传，自动拿到新 ID，不会撞持久化主键
 
     每个请求建立工作上下文并保存执行前后的操作与结束状态；includeContext=True
     时共享聊天的当前上下文，同上下文的任务串行执行，前序任务的操作记录注入
@@ -60,7 +64,7 @@ async def runRequest(
 
     # 身份来自入口校验过的请求，能力只认这里的 chatID / userID
     task = TaskInfo(
-        taskID=str(uuid.uuid4()),
+        taskID=taskID or str(uuid.uuid4()),
         chatID=str(request.chatID),
         userID=request.userID,
         triggerMessageID=request.triggerMessageID,
@@ -86,6 +90,11 @@ async def runRequest(
     # 独立上下文一次性使用，不建门（否则每个请求都会留下永久门条目）
     async with executionSlot(contextID, gated=request.includeContext) as valid:
         if not valid:
+            await logSystemEvent(
+                "LLM 任务排队被作废",
+                f"task={task.taskID}, context={contextID}，排队期间同上下文的任务被停止，未开始",
+                LogLevel.WARNING,
+            )
             return TaskOutcome(
                 status=TaskStatus.STOPPED, detail="排队期间同上下文的任务被停止",
                 taskID=task.taskID, contextID=contextID,
@@ -103,6 +112,12 @@ async def runRequest(
             )
 
         registerTask(task, chatID=task.chatID, contextID=contextID, preview=request.displayOriginalMsg)
+        await logSystemEvent(
+            "LLM 任务开始",
+            f"task={task.taskID}, chat={task.chatID}, context={contextID}, "
+            f"{'共享' if request.includeContext else '独立'}上下文",
+            LogLevel.INFO,
+        )
         try:
             modelCalls = 0
             try:
@@ -174,6 +189,8 @@ async def runRequest(
                 "LLM 任务失败", f"task={task.taskID}, {outcome.detail}", LogLevel.ERROR,
             )
         return outcome
+
+
 
 
 async def _createTaskRecord(store, contextID: str, taskID: str) -> None:

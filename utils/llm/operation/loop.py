@@ -89,12 +89,14 @@ async def runTask(
 
     while modelCalls < maxModelCalls:
         if task.stopEvent.is_set():
+            await _logStopped(task, modelCalls, maxModelCalls, "下一次调用模型前")
             return _outcome(TaskStatus.STOPPED, "在调用模型前收到停止信号")
 
         if journal is not None:
             try:
                 journal.checkReady()
             except Exception as e:
+                await _logAborted(task, modelCalls, maxModelCalls, "LLM 工作上下文存储不可用", "调用前", e)
                 return _outcome(TaskStatus.FAILED, "工作上下文存储不可用", e)
 
         # ── 调用模型 ──
@@ -107,9 +109,14 @@ async def runTask(
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            await _logAborted(
+                task, modelCalls, maxModelCalls, "LLM 模型请求失败",
+                f"调用失败：{type(e).__name__}", e,
+            )
             return _outcome(TaskStatus.FAILED, f"模型请求失败：{type(e).__name__}", e)
         rejectReason = ""
         if task.stopEvent.is_set():
+            await _logStopped(task, modelCalls, maxModelCalls, "模型返回后")
             return _outcome(TaskStatus.STOPPED, "模型请求返回后收到停止信号")
 
         # ── 整批解析与校验：任何一处不合法，整批零执行 ──
@@ -117,7 +124,7 @@ async def runTask(
             batch = parseBatch(output)
         except BatchFormatError as e:
             rejectReason = str(e)
-            await _logRejected(task, modelCalls, rejectReason)
+            await _logRejected(task, modelCalls, maxModelCalls, rejectReason)
             continue
 
         problems = []
@@ -127,24 +134,29 @@ async def runTask(
                 problems.append(f"第 {position} 个操作（{name}）：{reason}")
         if problems:
             rejectReason = "\n".join(problems)
-            await _logRejected(task, modelCalls, rejectReason)
+            await _logRejected(task, modelCalls, maxModelCalls, rejectReason)
             continue
 
         # ── 按序处理：前一个没成功，后面的不再开始 ──
         batchSucceeded = True
         for name, args in batch.operations:
-            operation = Operation(index=len(records) + 1, name=name, args=args)
+            operation = Operation(index=len(records) + 1, name=name, args=args, modelCall=modelCalls)
             stoppedBeforeExecution = False
 
             if not batchSucceeded:
                 result = OperationResult(status=OperationStatus.SKIPPED)
             else:
                 if task.stopEvent.is_set():
+                    await _logStopped(task, modelCalls, maxModelCalls, f"操作 #{operation.index} 开始前")
                     return _outcome(TaskStatus.STOPPED, f"在操作 #{operation.index} 开始前收到停止信号")
                 if journal is not None:
                     try:
                         await journal.beforeOperation(operation)
                     except Exception as e:
+                        await _logAborted(
+                            task, modelCalls, maxModelCalls, "LLM 操作执行前保存失败",
+                            f"调用，操作 #{operation.index}", e,
+                        )
                         return _outcome(TaskStatus.FAILED, f"操作 #{operation.index} 执行前保存失败", e)
                 if task.stopEvent.is_set():
                     stoppedBeforeExecution = True
@@ -159,8 +171,13 @@ async def runTask(
                     await journal.afterOperation(record)
                 except Exception as e:
                     # 实际执行结果先进入内存记录；保存失败作为任务故障另行报告。
+                    await _logAborted(
+                        task, modelCalls, maxModelCalls, "LLM 操作结果保存失败",
+                        f"调用，操作 #{operation.index}", e,
+                    )
                     return _outcome(TaskStatus.FAILED, f"操作 #{operation.index} 的结果保存失败", e)
             if stoppedBeforeExecution:
+                await _logStopped(task, modelCalls, maxModelCalls, f"操作 #{operation.index} 执行前保存期间")
                 return _outcome(TaskStatus.STOPPED, f"操作 #{operation.index} 执行前保存期间收到停止信号")
             if result.status not in _SUCCESS_STATUSES:
                 batchSucceeded = False
@@ -169,10 +186,14 @@ async def runTask(
         if batch.end and batchSucceeded:
             return _outcome(TaskStatus.COMPLETED)
 
-    detail = f"已调用模型 {modelCalls} 次"
-    if rejectReason:
-        detail += f"；最后一次输出整批没有执行：{rejectReason[:_LOG_DETAIL_LEN]}"
-    return _outcome(TaskStatus.LIMIT_REACHED, detail)
+    rejectSuffix = (
+        f"；最后一次输出整批没有执行：{rejectReason[:_LOG_DETAIL_LEN]}" if rejectReason else ""
+    )
+    limitDetail = (
+        f"task={task.taskID}, 达到模型调用上限（{maxModelCalls} 次），任务结束{rejectSuffix}"
+    )
+    await logSystemEvent("LLM 任务达到调用上限", limitDetail, LogLevel.WARNING)
+    return _outcome(TaskStatus.LIMIT_REACHED, f"已调用模型 {modelCalls} 次{rejectSuffix}")
 
 
 
@@ -228,10 +249,31 @@ async def _handleOne(capability: Capability, operation: Operation, task: TaskInf
         )
 
 
-async def _logRejected(task: TaskInfo, modelCalls: int, reason: str) -> None:
+async def _logRejected(task: TaskInfo, modelCalls: int, maxModelCalls: int, reason: str) -> None:
     """为被拒绝的批次记下日志——通常是因为模型的输出格式错误而被拒绝。"""
     await logSystemEvent(
         "LLM 操作批次未执行",
-        f"task={task.taskID}, 第 {modelCalls} 次调用：{reason[:_LOG_DETAIL_LEN]}",
+        f"task={task.taskID}, 第 {modelCalls}/{maxModelCalls} 次调用被拒："
+        f"{reason[:_LOG_DETAIL_LEN]}，整批未执行，继续下一次调用",
+        LogLevel.WARNING,
+    )
+
+
+async def _logAborted(
+    task: TaskInfo, modelCalls: int, maxModelCalls: int, title: str, where: str, e: Exception,
+) -> None:
+    """为异常终止的任务记下日志；where 说明第几次调用的哪个环节出了问题。"""
+    await logSystemEvent(
+        title,
+        f"task={task.taskID}, 第 {modelCalls}/{maxModelCalls} 次{where}，任务终止",
+        LogLevel.ERROR, exception=e,
+    )
+
+
+async def _logStopped(task: TaskInfo, modelCalls: int, maxModelCalls: int, stage: str) -> None:
+    """为收到停止信号而结束的任务记下日志；stage 说明停在了哪个位置。"""
+    await logSystemEvent(
+        "LLM 任务被停止",
+        f"task={task.taskID}, 已调用 {modelCalls}/{maxModelCalls} 次，{stage}收到停止信号，任务停止",
         LogLevel.WARNING,
     )

@@ -177,7 +177,7 @@ def _storedMemory(**overrides) -> dict:
 
 
 def _memoryOperation(**overrides) -> Operation:
-    return Operation(index=1, name=MEMORY_CAPABILITY_NAME, args=_addArgs(**overrides))
+    return Operation(index=1, name=MEMORY_CAPABILITY_NAME, args=_addArgs(**overrides), modelCall=1)
 
 
 def _globalAdd(content: str = "A", **fields) -> MemoryAction:
@@ -548,7 +548,7 @@ async def test_memoryOperationRunsThroughLoop():
 
     action, operation, submittedTask = submit.await_args.args
     assert action == parseActionDict(_addArgs(priority=2))
-    assert operation == Operation(index=1, name="memory_action", args=_addArgs(priority=2))
+    assert operation == Operation(index=1, name="memory_action", args=_addArgs(priority=2), modelCall=1)
     assert submittedTask is task
 
 
@@ -659,6 +659,8 @@ async def test_submittingMemoryCapabilityHandsRequestToSubmitMemoryAction(monkey
     kwargs = dict(submit.await_args.kwargs)
     # 首次生成要读自动批准开关
     assert kwargs.pop("respectAutoApprove", True) is True
+    # 任务进度行取自执行时的任务与操作，而不是构造时的请求
+    assert kwargs.pop("progressLine") == "任务 t1\n模型调用 1/16 次 · 操作 #1"
     assert kwargs == {
         "bot": bot,
         "botData": botData,
@@ -689,6 +691,7 @@ async def test_submittingMemoryCapabilityReviewCardGoesToFirstOps():
     assert sent["chat_id"] == 111
     assert "喜欢乌龙茶" in sent["text"]
     assert "你爱喝什么" in sent["text"]
+    assert "任务 t1\n模型调用 1/16 次 · 操作 #1" in sent["text"]
 
     entry = botData[memoryReviewKey(100, 601)]
     assert entry["chatID"] == 100

@@ -16,6 +16,7 @@ downloadImages / _enqueueLLMDebounce 是 async def，用 AsyncMock。
 
 import asyncio
 from contextlib import ExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch, call, MagicMock, AsyncMock
 
@@ -29,6 +30,7 @@ from handlers.llm import (
     _HINT_MODEL_FAILED,
     _HINT_MODEL_RETRYABLE,
     _HINT_NO_OPS,
+    _HINT_STATUS_FAIL,
     _HINT_STOPPED,
     _HINT_UNFINISHED,
     _takeExtraBlocks,
@@ -36,6 +38,7 @@ from handlers.llm import (
     _enqueueLLMDebounce,
     _runLLMPipeline,
     handleLLMMessage,
+    handleStopCallback,
 )
 from utils.core.logger import LogLevel
 from utils.llm.capability import (
@@ -164,17 +167,20 @@ class _TaskDouble:
         self.raises = raises
         self.callCount = 0
         self.request = None
+        self.taskID = ""
         self.capabilities: list = []
         self.results: list[OperationResult] = []
 
-    async def __call__(self, request, *, capabilities, feedback=""):
+    async def __call__(self, request, *, capabilities, feedback="", taskID=""):
         self.callCount += 1
         self.request = request
+        self.taskID = taskID
         self.capabilities = list(capabilities)
         if self.raises is not None:
             raise self.raises
         if self.outcome is not None:
-            return self.outcome
+            # runRequest 契约：返回的 outcome 携带本次执行的 taskID
+            return replace(self.outcome, taskID=taskID)
 
         byName = {capability.name: capability for capability in capabilities}
         task = TaskInfo(
@@ -243,6 +249,11 @@ class _Pipeline:
     def sentTexts(self) -> list[str]:
         """经 bot.send_message 发出的文本，按发送顺序。"""
         return [sent.kwargs["text"] for sent in self.context.bot.send_message.await_args_list]
+
+    def sendsTo(self, chatID) -> list:
+        """发给指定聊天的 send_message 调用（其余是发给 ops 的状态卡/审核卡）。"""
+        return [sent for sent in self.context.bot.send_message.await_args_list
+                if sent.kwargs.get("chat_id") == chatID]
 
     def loggedEvents(self) -> list[str]:
         return [logged.args[1] for logged in self.logAction.await_args_list]
@@ -475,7 +486,8 @@ class TestCapabilityWiring:
             replyToMessageID=_TRIGGER_MSG_ID,
             maxLength=TG_MESSAGE_MAX_LEN,
         )
-        pipeline.context.bot.send_message.assert_not_awaited()
+        # 发言走 sendReply；send_message 只有发给 ops 的状态卡
+        assert [s.kwargs["chat_id"] for s in pipeline.context.bot.send_message.await_args_list] == [111]
         assert pipeline.context.bot_data == {}
         assert pipeline.sleep.await_args_list == [call(LLM_DEBOUNCE_SECONDS)]
 
@@ -483,6 +495,9 @@ class TestCapabilityWiring:
         pipeline = _Pipeline(autoMode="off", ops=("111", "222"))
         bot = pipeline.context.bot
         bot.send_message.side_effect = [
+            # 前两张是任务启动状态卡，后两张才是审核卡
+            SimpleNamespace(message_id=301),
+            SimpleNamespace(message_id=302),
             SimpleNamespace(message_id=501),
             SimpleNamespace(message_id=502),
         ]
@@ -492,7 +507,7 @@ class TestCapabilityWiring:
 
         assert task.results[0].status == OperationStatus.SUBMITTED
         pipeline.sendReply.assert_not_awaited()
-        assert [sent.kwargs["chat_id"] for sent in bot.send_message.await_args_list] == [111, 222]
+        assert [sent.kwargs["chat_id"] for sent in bot.send_message.await_args_list] == [111, 222, 111, 222]
         for reviewMsgID, opsID in ((501, 111), (502, 222)):
             entry = pipeline.context.bot_data[replyReviewKey(_CHAT_ID, reviewMsgID)]
             assert entry["reply"] == _REPLY_TEXT
@@ -515,8 +530,9 @@ class TestCapabilityWiring:
         await pipeline.run(task)
 
         assert task.results[0].status == OperationStatus.SUBMITTED
-        bot.send_message.assert_awaited_once()
-        assert bot.send_message.await_args.kwargs["chat_id"] == 111
+        sends = bot.send_message.await_args_list
+        # 前两张状态卡发给每位 ops，第三张才是发给首位 ops 的记忆审核卡
+        assert [s.kwargs["chat_id"] for s in sends] == [111, 222, 111]
         entry = pipeline.context.bot_data[memoryReviewKey(_CHAT_ID, 601)]
         assert (entry["action"]["action"], entry["action"]["content"]) == ("add", "喜欢乌龙茶")
         assert entry["opsID"] == 111
@@ -539,7 +555,11 @@ class TestCapabilityWiring:
         assert (reaction["chat_id"], reaction["message_id"]) == (_CHAT_ID, _TRIGGER_MSG_ID)
         assert [item.emoji for item in reaction["reaction"]] == ["👍"]
         pipeline.recordReaction.assert_awaited_once_with(_CHAT_ID, "👍")
-        bot.send_message.assert_not_awaited()
+        if autoMode == "console":
+            bot.send_message.assert_not_awaited()
+        else:
+            # on/off 只发给 ops 状态卡，不向触发聊天发言
+            assert [s.kwargs["chat_id"] for s in bot.send_message.await_args_list] == [111]
         assert pipeline.context.bot_data == {}
 
 
@@ -581,6 +601,146 @@ class TestRateLimit:
             pipeline.addRateLimit.assert_not_called()
 
 
+class TestStatusCards:
+    """on/off 模式任务开始前向 ops 投递状态卡；至少一位收到才开始调用模型，结束时改写为终态并撤下停止按钮。"""
+
+    async def test_status_cards_carry_taskID_and_stop_button(self):
+        pipeline = _Pipeline(autoMode="on", ops=("111", "222"))
+        bot = pipeline.context.bot
+        bot.send_message.side_effect = [
+            SimpleNamespace(message_id=301), SimpleNamespace(message_id=302),
+        ]
+        task = _TaskDouble([_MESSAGE_OP])
+
+        await pipeline.run(task)
+
+        assert task.callCount == 1 and task.taskID
+        sends = bot.send_message.await_args_list
+        assert [s.kwargs["chat_id"] for s in sends] == [111, 222]
+        for sent in sends:
+            text = sent.kwargs["text"]
+            assert "🟢 LLM 任务启动" in text
+            # 卡上只显示短码；完整 UUID 留在日志里，由停止按钮的 callback 携带
+            assert task.taskID[:8] in text and task.taskID not in text
+            assert sent.kwargs["parse_mode"] == "HTML"
+            button = sent.kwargs["reply_markup"].inline_keyboard[0][0]
+            assert button.text == "⏹ 停止任务"
+            assert button.callback_data == f"llm:stop:{task.taskID}"
+
+    async def test_all_deliveries_failed_blocks_task(self):
+        pipeline = _Pipeline(autoMode="on")
+
+        async def sendByChat(**kwargs):
+            # 状态卡发 ops 全部断网；发给触发聊天的提示正常送达
+            if kwargs["chat_id"] == 111:
+                raise NetworkError("断网")
+            return SimpleNamespace(message_id=1)
+
+        pipeline.context.bot.send_message.side_effect = sendByChat
+        task = _TaskDouble([_MESSAGE_OP])
+
+        await pipeline.run(task)
+
+        assert task.callCount == 0
+        hints = pipeline.sendsTo(_CHAT_ID)
+        assert len(hints) == 1 and hints[0].kwargs["text"] == _HINT_STATUS_FAIL
+        assert any("投递全部失败" in event for event in pipeline.loggedEvents())
+        pipeline.context.bot.edit_message_text.assert_not_awaited()
+
+    async def test_partial_delivery_failure_still_runs_task(self):
+        pipeline = _Pipeline(autoMode="on", ops=("111", "222"))
+
+        async def sendByChat(**kwargs):
+            if kwargs["chat_id"] == 222:
+                raise NetworkError("断网")
+            return SimpleNamespace(message_id=301)
+
+        pipeline.context.bot.send_message.side_effect = sendByChat
+        task = _TaskDouble([_MESSAGE_OP])
+
+        await pipeline.run(task)
+
+        assert task.callCount == 1
+        # 只有投递成功的那张卡被改写为终态
+        edits = pipeline.context.bot.edit_message_text.await_args_list
+        assert [(e.kwargs["chat_id"], e.kwargs["message_id"]) for e in edits] == [(111, 301)]
+
+    @pytest.mark.parametrize("status, icon, label", [
+        (TaskStatus.COMPLETED, "✅", "已完成"),
+        (TaskStatus.LIMIT_REACHED, "⚠️", "达到调用上限"),
+        (TaskStatus.STOPPED, "⏹", "被停止"),
+        (TaskStatus.FAILED, "❌", "失败"),
+    ])
+    async def test_cards_finalized_with_keyboard_removed(self, status, icon, label):
+        pipeline = _Pipeline()
+        pipeline.context.bot.send_message.return_value = SimpleNamespace(message_id=301)
+        task = _TaskDouble(outcome=TaskOutcome(
+            status=status, records=(_makeRecord(),), modelCalls=2, detail="停止于第 2 次调用",
+        ))
+
+        await pipeline.run(task)
+
+        edit = pipeline.context.bot.edit_message_text.await_args
+        assert edit.kwargs["reply_markup"] is None
+        text = edit.kwargs["text"]
+        assert f"{icon} LLM 任务{label}" in text
+        assert task.taskID[:8] in text and task.taskID not in text
+        # 终态卡带回触发消息预览，两张卡能对上同一个任务
+        assert "当前" in text
+        assert "模型调用 2 次 · 操作 1 个" in text
+        assert "停止于第 2 次调用" in text
+
+    async def test_console_mode_skips_status_cards(self):
+        """console 模式的本地入口（llm tasks/stop）已够用，不投卡也不改写。"""
+        pipeline = _Pipeline(autoMode="console")
+        task = _TaskDouble()
+
+        await pipeline.run(task)
+
+        assert task.callCount == 1
+        pipeline.context.bot.send_message.assert_not_awaited()
+        pipeline.context.bot.edit_message_text.assert_not_awaited()
+
+    async def test_stop_callback_from_authorized_operator(self):
+        query = SimpleNamespace(
+            data="llm:stop:t-1",
+            from_user=SimpleNamespace(id=7, full_name="ops酱"),
+            answer=AsyncMock(),
+        )
+        with patch("handlers.llm.hasPermission", MagicMock(return_value=True)), \
+             patch("handlers.llm.stopTask", MagicMock(return_value="t-1")) as stopTask, \
+             patch("handlers.llm.logAction", AsyncMock()):
+            await handleStopCallback(SimpleNamespace(callback_query=query), None)
+
+        stopTask.assert_called_once_with("t-1")
+        query.answer.assert_awaited_once_with("已发出停止信号")
+
+    async def test_stop_callback_rejects_unauthorized_user(self):
+        query = SimpleNamespace(
+            data="llm:stop:t-1",
+            from_user=SimpleNamespace(id=8, full_name="路人"),
+            answer=AsyncMock(),
+        )
+        with patch("handlers.llm.hasPermission", MagicMock(return_value=False)), \
+             patch("handlers.llm.stopTask", MagicMock()) as stopTask:
+            await handleStopCallback(SimpleNamespace(callback_query=query), None)
+
+        stopTask.assert_not_called()
+        query.answer.assert_awaited_once_with("……只有管理员可以停止任务哦")
+
+    async def test_stop_callback_answers_for_unknown_task(self):
+        query = SimpleNamespace(
+            data="llm:stop:ghost",
+            from_user=SimpleNamespace(id=7, full_name="ops酱"),
+            answer=AsyncMock(),
+        )
+        with patch("handlers.llm.hasPermission", MagicMock(return_value=True)), \
+             patch("handlers.llm.stopTask", MagicMock(side_effect=ValueError("任务不存在或已结束"))):
+            await handleStopCallback(SimpleNamespace(callback_query=query), None)
+
+        query.answer.assert_awaited_once_with("❌ 任务不存在或已结束")
+
+
 class TestAbnormalEnd:
 
     @pytest.mark.parametrize("status, records, error, hint", [
@@ -596,19 +756,28 @@ class TestAbnormalEnd:
 
         await pipeline.run(task)
 
-        pipeline.context.bot.send_message.assert_awaited_once_with(chat_id=_CHAT_ID, text=hint)
+        # 状态卡发给 ops；发给触发聊天的只有一句固定说明
+        hints = pipeline.sendsTo(_CHAT_ID)
+        assert len(hints) == 1 and hints[0].kwargs["text"] == hint
         logged = pipeline.logAction.await_args
         assert "LLM 任务未正常完成" in logged.args[1]
         assert logged.args[3] == (LogLevel.ERROR if status == TaskStatus.FAILED else LogLevel.WARNING)
 
     async def test_hint_network_error_is_swallowed(self):
         pipeline = _Pipeline()
-        pipeline.context.bot.send_message.side_effect = NetworkError("断网")
+
+        async def sendByChat(*, chat_id, **kwargs):
+            # 状态卡发 ops 正常；发给触发聊天的提示断网
+            if chat_id == _CHAT_ID:
+                raise NetworkError("断网")
+            return SimpleNamespace(message_id=1)
+
+        pipeline.context.bot.send_message.side_effect = sendByChat
         task = _TaskDouble(outcome=TaskOutcome(status=TaskStatus.LIMIT_REACHED))
 
         await pipeline.run(task)
 
-        pipeline.context.bot.send_message.assert_awaited_once()
+        assert len(pipeline.sendsTo(_CHAT_ID)) == 1
         assert not any("后台任务异常" in event for event in pipeline.loggedEvents())
 
     async def test_completed_without_operations_stays_silent(self):
@@ -619,10 +788,12 @@ class TestAbnormalEnd:
         await pipeline.run(task)
 
         bot = pipeline.context.bot
-        bot.send_message.assert_not_awaited()
+        # send_message 只有发给 ops 的状态卡；触发聊天没有任何消息
+        assert pipeline.sendsTo(_CHAT_ID) == []
+        assert len(bot.send_message.await_args_list) == 1
         bot.set_message_reaction.assert_not_awaited()
         logged = pipeline.logAction.await_args
-        assert "LLM 任务结束且没有操作" in logged.args[1]
+        assert "LLM 任务完成" in logged.args[1]
         assert logged.args[3] == LogLevel.INFO
 
     async def test_completed_with_operations_sends_no_hint(self):
@@ -631,8 +802,9 @@ class TestAbnormalEnd:
 
         await pipeline.run(task)
 
-        assert pipeline.sentTexts() == []
-        pipeline.logAction.assert_not_awaited()
+        assert pipeline.sendsTo(_CHAT_ID) == []
+        # 正常完成也记一条收尾日志，但不会向触发方发提示
+        assert any("LLM 任务完成" in event for event in pipeline.loggedEvents())
 
 
 
@@ -662,7 +834,8 @@ class TestPipelineErrors:
 
         assert task.callCount == 1
         pipeline.logAction.assert_not_awaited()
-        pipeline.context.bot.send_message.assert_not_awaited()
+        # 取消路径只有此前已发出的状态卡，没有提示或审核消息
+        assert pipeline.sendsTo(_CHAT_ID) == []
 
     async def test_task_exception_is_logged_not_raised(self):
         pipeline = _Pipeline()
@@ -675,7 +848,7 @@ class TestPipelineErrors:
         assert logged.args[2] == "任务入口异常"
         assert logged.args[3] == LogLevel.ERROR
         pipeline.addRateLimit.assert_not_called()
-        pipeline.context.bot.send_message.assert_not_awaited()
+        assert pipeline.sendsTo(_CHAT_ID) == []
 
     async def test_pipeline_logs_error_before_target_is_known(self):
         pipeline = _Pipeline()

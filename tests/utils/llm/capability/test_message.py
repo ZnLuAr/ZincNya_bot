@@ -136,7 +136,7 @@ def _scriptedModel(*outputs):
 
 
 def _messageOperation(text=_REPLY_TEXT, **extraArgs) -> Operation:
-    return Operation(index=1, name=MESSAGE_CAPABILITY_NAME, args={"text": text, **extraArgs})
+    return Operation(index=1, name=MESSAGE_CAPABILITY_NAME, args={"text": text, **extraArgs}, modelCall=1)
 
 
 def _request(*, includeContext=False, **messageFields) -> TaskRequest:
@@ -305,7 +305,7 @@ async def test_messageOperationRunsThroughLoop():
     deliver.assert_awaited_once()
     text, operation, deliveredTask = deliver.await_args.args
     assert text == "你好喵"
-    assert operation == Operation(index=1, name="message", args={"text": "你好喵"})
+    assert operation == Operation(index=1, name="message", args={"text": "你好喵"}, modelCall=1)
     assert deliveredTask is task
 
 
@@ -397,6 +397,7 @@ async def test_sendingMessageCapabilityHandsRequestToDeliverMessage(monkeypatch)
     assert result is delivered
     deliver.assert_awaited_once_with(
         "你好喵", request=request, bot=bot, botData=botData, autoMode="off", opsList=opsList,
+        progressLine="任务 t1\n模型调用 1/16 次 · 操作 #1",
     )
     assert deliver.await_args.kwargs["request"] is request
     assert deliver.await_args.kwargs["botData"] is botData
@@ -418,6 +419,7 @@ async def test_sendingMessageCapabilityReviewCardUsesRequestOriginAndDisplay():
     assert "昨天喝了乌龙茶" in cardText
     assert "今天喝什么" in cardText
     assert f"<pre>{_REPLY_TEXT}</pre>" in cardText
+    assert "任务 t1\n模型调用 1/16 次 · 操作 #1" in cardText
 
     entry = botData[replyReviewKey(_CHAT_ID, 501)]
     assert entry["chatID"] == _CHAT_ID

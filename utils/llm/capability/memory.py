@@ -31,7 +31,7 @@ from utils.llm.models import DisplayBlocks, TaskRequest
 from utils.llm.operation.types import (
     Capability, Operation, OperationResult, OperationStatus, TaskInfo,
 )
-from utils.llm.review.cards import renderMemoryReviewCard
+from utils.llm.review.cards import buildProgressLine, renderMemoryReviewCard
 from utils.llm.review.items import addMemoryReviewItem, putMemoryReview
 
 
@@ -121,6 +121,7 @@ def makeSubmittingMemoryCapability(
 
     async def _submit(action, operation, task) -> OperationResult:
         origin = request.origin
+        progressLine = buildProgressLine(task.taskID, operation.modelCall, operation.index)
         return await submitMemoryAction(
             action,
             bot=bot,
@@ -131,6 +132,7 @@ def makeSubmittingMemoryCapability(
             userID=origin.userID,
             originalMsg=request.displayOriginalMsg,
             displayBlocks=request.displayBlocks,
+            progressLine=progressLine,
         )
 
     return makeMemoryCapability(_submit)
@@ -164,6 +166,7 @@ async def submitMemoryAction(
     originalMsg: str,
     displayBlocks: DisplayBlocks | None = None,
     respectAutoApprove: bool = True,
+    progressLine: str = "",
 ) -> OperationResult:
     """
     处理一个校验通过的记忆操作：自动批准并执行，或交给第一位 ops 审核。
@@ -232,6 +235,7 @@ async def submitMemoryAction(
             userID=userID,
             originalMsg=originalMsg,
             displayBlocks=displayBlocks,
+            progressLine=progressLine,
         )
     return OperationResult(
         status=OperationStatus.SUBMITTED,
@@ -249,9 +253,12 @@ async def _sendMemoryReviewCard(
     userID,
     originalMsg: str,
     displayBlocks: DisplayBlocks | None,
+    progressLine: str = "",
 ) -> None:
     """给一位 ops 发记忆操作审核卡（带 inline keyboard），并把审核项存进 bot_data。"""
-    text, markup = renderMemoryReviewCard(action, originalMsg, chatID, displayBlocks=displayBlocks)
+    text, markup = renderMemoryReviewCard(
+        action, originalMsg, chatID, displayBlocks=displayBlocks, progressLine=progressLine,
+    )
     sent = await bot.send_message(chat_id=opsID, text=text, reply_markup=markup, parse_mode="HTML")
 
     putMemoryReview(

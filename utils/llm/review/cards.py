@@ -10,7 +10,7 @@ Telegram 审核卡的文字与键盘。
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from config import TG_MESSAGE_MAX_LEN
+from config import LLM_TASK_MAX_MODEL_CALLS, TG_MESSAGE_MAX_LEN
 
 from utils.llm.models import DisplayBlocks
 from utils.telegramHelpers import escapeHtml, truncateText
@@ -78,7 +78,12 @@ def renderOriginalMsgBlock(originalMsg: str, displayBlocks: DisplayBlocks | None
     return f"<blockquote>{escapeHtml(truncated)}</blockquote>"
 
 
-def formatReviewText(originalMsg: str, reply: str, displayBlocks: DisplayBlocks | None = None) -> str:
+def buildProgressLine(taskID: str, modelCall: int, operationIndex: int) -> str:
+    """构造审核卡的任务进度（纯文本，转义由渲染函数统一完成）：任务 UUID、模型调用进度与操作序号。"""
+    return f"任务 {taskID}\n模型调用 {modelCall}/{LLM_TASK_MAX_MODEL_CALLS} 次 · 操作 #{operationIndex}"
+
+
+def formatReviewText(originalMsg: str, reply: str, displayBlocks: DisplayBlocks | None = None, progressLine: str = "") -> str:
     """
     构造回复审核卡片 HTML（blockquote 原始消息区 + <pre> Monospace 回复块）。
 
@@ -87,13 +92,16 @@ def formatReviewText(originalMsg: str, reply: str, displayBlocks: DisplayBlocks 
     各动态段先截断原始再转义（铁律），整体不裸截断 escape 文本。
     保留为纯文本入口（返回 HTML 字符串），供 renderReviewCard 加 suffix 后发给 ops。
     displayBlocks 透传 renderOriginalMsgBlock（结构化展示，None 走退化路径）。
+    progressLine 非空时作为斜体行插在标题下（buildProgressLine 的产出）。
     """
     # 回复以 <pre> Monospace 块展示生成物原文：审核视角看的就是将要发送的内容，
     # 不做 Markdown 富文本渲染（富文本在发送路径 sendLLMReply → prepareMarkdownReply 才生效）
     replyBlock = f"<pre>{escapeHtml(truncateCardText(reply, _REPLY_PREVIEW_LEN))}</pre>"
     originalBlock = renderOriginalMsgBlock(originalMsg, displayBlocks)
+    progress = f"<i>{escapeHtml(progressLine)}</i>\n\n" if progressLine else ""
     return (
         "[生成回复待审核]\n\n"
+        f"{progress}"
         f"{originalBlock}\n\n"
         f"<b>回复</b>\n{replyBlock}\n\n"
         f"<i>💡 回复此消息以 :edit 修改 / :fb 补充反馈喵</i>"
@@ -111,17 +119,18 @@ def buildReviewKeyboard(chatID) -> InlineKeyboardMarkup:
     ])
 
 
-def renderReviewCard(originalMsg: str, reply: str, chatID, suffix: str = "", displayBlocks: DisplayBlocks | None = None) -> tuple[str, InlineKeyboardMarkup]:
+def renderReviewCard(originalMsg: str, reply: str, chatID, suffix: str = "", displayBlocks: DisplayBlocks | None = None, progressLine: str = "") -> tuple[str, InlineKeyboardMarkup]:
     """
     构造回复审核卡片 (text, markup)。
     suffix 接 retry/feedback 的动态后缀（正在生成 / 失败恢复），整体再截断到 TG 上限。
     displayBlocks 透传 formatReviewText（结构化展示，None 走退化路径）。
+    progressLine 透传 formatReviewText（任务进度行，旧卡更新路径不传）。
     """
-    text = formatReviewText(originalMsg, reply, displayBlocks) + suffix
+    text = formatReviewText(originalMsg, reply, displayBlocks, progressLine) + suffix
     return truncateCardText(text, TG_MESSAGE_MAX_LEN), buildReviewKeyboard(chatID)
 
 
-def formatMemoryReviewText(action: dict, originalMsg: str, displayBlocks: DisplayBlocks | None = None) -> str:
+def formatMemoryReviewText(action: dict, originalMsg: str, displayBlocks: DisplayBlocks | None = None, progressLine: str = "") -> str:
     """
     构造记忆审核卡片 HTML（普通文本标题 + 字段行 + 触发消息 blockquote）。
 
@@ -170,6 +179,10 @@ def formatMemoryReviewText(action: dict, originalMsg: str, displayBlocks: Displa
     if f["actionType"] in ("add", "update"):
         lines.append("\n<i>💡 回复此消息并以 :edit 开头修改记忆内容</i>")
 
+    if progressLine:
+        # 进度行插在标题之后：重组一次比在字段段中间插入更稳
+        lines.insert(1, f"<i>{escapeHtml(progressLine)}</i>")
+        lines.insert(2, "")
     return "\n".join(lines)
 
 
@@ -183,11 +196,13 @@ def buildMemoryReviewKeyboard(chatID) -> InlineKeyboardMarkup:
     ])
 
 
-def renderMemoryReviewCard(action: dict, originalMsg: str, chatID, suffix: str = "", displayBlocks: DisplayBlocks | None = None) -> tuple[str, InlineKeyboardMarkup]:
+def renderMemoryReviewCard(action: dict, originalMsg: str, chatID, suffix: str = "", displayBlocks: DisplayBlocks | None = None, progressLine: str = "") -> tuple[str, InlineKeyboardMarkup]:
     """
     构造记忆审核卡片 (text, markup)。
     memory 审核不支持 :fb（handleFeedbackRetry 拒绝 llm_memreview_），故提示只有 :edit。
     displayBlocks 透传 formatMemoryReviewText（结构化展示，None 走退化路径）。
+    progressLine 透传 formatMemoryReviewText（任务进度行，旧卡更新路径不传）。
     """
-    text = formatMemoryReviewText(action, originalMsg, displayBlocks) + suffix
+    text = formatMemoryReviewText(action, originalMsg, displayBlocks, progressLine) + suffix
+
     return truncateCardText(text, TG_MESSAGE_MAX_LEN), buildMemoryReviewKeyboard(chatID)

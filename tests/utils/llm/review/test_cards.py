@@ -9,8 +9,10 @@ tests/utils/llm/review/test_cards.py
 
 from telegram import InlineKeyboardMarkup
 
+from config import LLM_TASK_MAX_MODEL_CALLS
+
 from utils.llm.models import DisplayBlocks
-from utils.llm.review.cards import renderMemoryReviewCard, renderReviewCard
+from utils.llm.review.cards import buildProgressLine, renderMemoryReviewCard, renderReviewCard
 
 
 
@@ -83,6 +85,23 @@ class TestRenderReviewCard:
                 assert parts[1] == "review"
                 assert parts[3] == "999"
 
+    def test_progress_line_as_italic_paragraph_below_title(self):
+        progress = buildProgressLine("t1", 2, 3)
+        text, _ = renderReviewCard("msg", "reply", 1, progressLine=progress)
+        assert text.split("\n\n")[1] == f"<i>{progress}</i>"
+
+    def test_empty_progress_line_keeps_plain_card(self):
+        """旧卡更新路径不传 progressLine，文案与此前完全一致。"""
+        assert renderReviewCard("msg", "reply", 1) == renderReviewCard("msg", "reply", 1, progressLine="")
+
+
+class TestBuildProgressLine:
+
+    def test_format_carries_task_call_and_operation(self):
+        assert buildProgressLine("t1", 2, 3) == (
+            f"任务 t1\n模型调用 2/{LLM_TASK_MAX_MODEL_CALLS} 次 · 操作 #3"
+        )
+
 
 
 
@@ -141,6 +160,12 @@ class TestRenderMemoryReviewCard:
     def test_suffix_appended(self):
         text, _ = renderMemoryReviewCard(self._addAction(), "触发", 1, suffix="\n\n尾注")
         assert text.endswith("尾注")
+
+    def test_progress_line_as_italic_line_below_title(self):
+        progress = buildProgressLine("t1", 1, 2)
+        text, _ = renderMemoryReviewCard(self._addAction(), "触发", 1, progressLine=progress)
+        # 进度行（内部含换行）整体插在标题之后
+        assert text.startswith(f"[记忆操作待审核 · ADD]\n<i>{progress}</i>\n")
 
     def test_keyboard_callback_data_is_4_segments(self):
         """记忆 callback_data 4 段 llm:memreview:{action}:{chatID}"""

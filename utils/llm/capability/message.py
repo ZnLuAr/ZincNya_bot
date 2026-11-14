@@ -24,7 +24,7 @@ from utils.llm.models import TaskRequest
 from utils.llm.operation.types import (
     Capability, Operation, OperationResult, OperationStatus, TaskInfo,
 )
-from utils.llm.review.cards import renderReviewCard
+from utils.llm.review.cards import buildProgressLine, renderReviewCard
 from utils.llm.review.items import addReviewItem, putReplyReview
 from utils.telegramHelpers import sendLLMReply
 
@@ -102,8 +102,10 @@ def makeSendingMessageCapability(
     """发言按 autoMode 直接发送或送审的能力；参数含义见 deliverMessage。"""
 
     async def _deliver(text, operation, task) -> OperationResult:
+        progressLine = buildProgressLine(task.taskID, operation.modelCall, operation.index)
         return await deliverMessage(
             text, request=request, bot=bot, botData=botData, autoMode=autoMode, opsList=opsList,
+            progressLine=progressLine,
         )
 
     return makeMessageCapability(_deliver)
@@ -133,6 +135,7 @@ async def deliverMessage(
     botData: dict,
     autoMode: str,
     opsList: list,
+    progressLine: str = "",
 ) -> OperationResult:
     """
     按 autoMode 直接发送或送审一条发言，交回实际结果。
@@ -143,6 +146,7 @@ async def deliverMessage(
         botData: 存放 Telegram 审核项的 bot_data
         autoMode: "on" / "off" / "console"
         opsList: 有 LLM 权限的 ops；三种模式都要求非空，入口在调用模型前已经检查过
+        progressLine: 审核卡的任务进度行（buildProgressLine 的产出；重试路径不传）
 
     Telegram 明确拒绝（BadRequest / Forbidden）记失败；超时记结果不确定；其余网络错误
     在 on 模式下等待后重发一次，审核模式记结果不确定。其他异常不在这里处理，
@@ -161,6 +165,7 @@ async def deliverMessage(
         elif autoMode == "off":
             await _sendReviewCards(
                 text, request=request, bot=bot, botData=botData, opsList=opsList,
+                progressLine=progressLine,
             )
         else:
             await _queueForConsole(text, request=request, bot=bot, opsID=opsList[0])
@@ -226,7 +231,7 @@ async def _sendDirectly(text: str, *, request: TaskRequest, bot) -> None:
     await logAction("System", "", f"生成的消息：{text}", LogLevel.INFO, LogChildType.LAST_CHILD)
 
 
-async def _sendReviewCards(text: str, *, request: TaskRequest, bot, botData: dict, opsList: list) -> None:
+async def _sendReviewCards(text: str, *, request: TaskRequest, bot, botData: dict, opsList: list, progressLine: str = "") -> None:
     """
     off：给每位 ops 发一张审核卡。
 
@@ -238,7 +243,10 @@ async def _sendReviewCards(text: str, *, request: TaskRequest, bot, botData: dic
     lastError = None
     for opsID in opsList:
         try:
-            await _sendReviewCard(text, request=request, bot=bot, botData=botData, opsID=int(opsID))
+            await _sendReviewCard(
+                text, request=request, bot=bot, botData=botData, opsID=int(opsID),
+                progressLine=progressLine,
+            )
             delivered += 1
         except Exception as e:
             lastError = e
@@ -255,14 +263,16 @@ async def _sendReviewCards(text: str, *, request: TaskRequest, bot, botData: dic
     await logAction("System", "", f"生成的消息：{text}", LogLevel.INFO, LogChildType.LAST_CHILD)
 
 
-async def _sendReviewCard(text: str, *, request: TaskRequest, bot, botData: dict, opsID: int) -> None:
+async def _sendReviewCard(text: str, *, request: TaskRequest, bot, botData: dict, opsID: int, progressLine: str = "") -> None:
     """给一位 ops 发审核卡（带 inline keyboard），并把审核项存进 bot_data。"""
     origin = request.origin
     originalMsg = request.displayOriginalMsg
     displayBlocks = request.displayBlocks
 
     # 一次发送带 keyboard（callback_data 不含 msgID，无需先发再改）
-    cardText, markup = renderReviewCard(originalMsg, text, origin.chatID, displayBlocks=displayBlocks)
+    cardText, markup = renderReviewCard(
+        originalMsg, text, origin.chatID, displayBlocks=displayBlocks, progressLine=progressLine,
+    )
     sent = await bot.send_message(chat_id=opsID, text=cardText, reply_markup=markup, parse_mode="HTML")
 
     putReplyReview(
