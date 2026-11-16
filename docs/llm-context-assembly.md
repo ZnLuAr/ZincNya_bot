@@ -12,7 +12,7 @@
 
 ## 概述
 
-LLM 生成回复时，它看到的"用户消息"其实不只是用户打出来的那一句话——背后还有知识库检索结果、长期记忆、聊天历史、扩展模块注入的上下文。handler 负责收集请求级数据，`utils/llm/contextBuilder.py` 负责把这些普通数据按层级排序并渲染。
+LLM 生成回复时，它看到的"用户消息"其实不只是用户打出来的那一句话——背后还有知识库检索结果、长期记忆、聊天历史、扩展模块注入的上下文。handler 负责收集请求级数据，`utils/llm/backgroundBuilder.py` 负责把这些普通数据按层级排序并渲染。
 
 以前的做法是把这些块按写代码的顺序依次拼接，没有明确的分层逻辑，也没有统一的排序规则。此次的优化引入了 **Query Reinforcement + 三层结构** 的设计，这样，上下文的组装就变得更规范、更易扩展了。
 
@@ -232,7 +232,7 @@ class ContextTier(IntEnum):
 所有上下文块按 tier 值从小到大排列（`IntEnum` 可以直接比较，不需要 `.value`）：
 
 ```python
-# utils/llm/contextBuilder.py
+# utils/llm/backgroundBuilder.py
 allBlocks.sort(key=lambda b: b[0])
 ```
 
@@ -436,9 +436,9 @@ allBlocks.sort(key=lambda b: b[0])
 
 假设要加一个"天气块"，在用户问天气时注入当前天气数据。
 
-### 方案 A：核心块（改 contextBuilder）
+### 方案 A：核心块（改 backgroundBuilder）
 
-如果这个块是"每次调用都可能需要"的核心功能，可以加到 `contextBuilder` 里：
+如果这个块是"每次调用都可能需要"的核心功能，可以加到 `backgroundBuilder` 里：
 
 ```python
 # buildConversationContext 里
@@ -459,9 +459,9 @@ if weatherBlock:
 1. 创建 `handlers/weather.py`（放在 group 1）
 2. 检测用户消息是否在问天气
 3. 如果命中，构建天气上下文块，推入 `bot_data[f"llm_extra_blocks_{chatID}_{messageID}"]["weather"]`
-4. LLM handler 按当前消息 ID 消费，再传给 `contextBuilder` 渲染
+4. LLM handler 按当前消息 ID 消费，再传给 `backgroundBuilder` 渲染
 
-**推荐方案 B**，因为它不会让 `contextBuilder` 和新模块耦合。
+**推荐方案 B**，因为它不会让 `backgroundBuilder` 和新模块耦合。
 
 ### Tier 选择指南
 

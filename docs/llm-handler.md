@@ -1,6 +1,6 @@
 # LLM Handler 架构文档
 
-> 最后更新：2026-11-13
+> 最后更新：2026-11-15
 >
 > Written by ZincNya~ ❤
 
@@ -88,10 +88,11 @@ utils/llm/
 ├── __init__.py         # 统一导出
 ├── config.py           # 配置：开关、模式、模型、触发、记忆
 ├── state.py            # 运行时状态：速率限制、防抖缓冲与 one-shot context
-├── contextBuilder.py   # 上下文组装（背景侧：memory + knowledge + history）
+├── backgroundBuilder.py # 上下文组装（背景侧：memory + knowledge + history）
 ├── messagePrep.py      # Telegram 消息正文、引用与来源提取
 ├── models.py           # 消息、任务请求和收集结果的数据对象
-├── task.py             # 任务入口：首次生成与审核重试共用（runRequest / collectOutput）
+├── task.py             # 任务入口：runRequest 运行任务（可带 ForkStart 分叉），collectOutput 只收集不送出（评估脚本用）
+├── statusCards.py      # 任务状态卡：开始前投递、结束后改写终态
 ├── trigger.py          # 群聊触发判断（私聊 / @entity / 关键词）
 ├── promptSafety.py     # 提示注入防护（分隔符中和）
 ├── vision.py           # 图片引用提取与下载
@@ -100,7 +101,8 @@ utils/llm/
 │   ├── _guardrails.py  # SYSTEM_GUARDRAILS 安全规则
 │   └── _request.py     # 重试策略
 ├── context/
-│   ├── store.py        # 上下文、任务与加密操作记录的事务存储
+│   ├── store.py        # 上下文、任务与加密操作记录的事务存储（含 compactContext 压缩重排）
+│   ├── basis.py        # 任务登记：模型输入与操作记录，供审核分叉重试复现当时条件
 │   ├── journal.py      # 存储初始化、执行前后的保存适配与前序记录的历史块渲染
 │   └── runtime.py      # 运行任务登记（停止入口）与同上下文执行权串行
 ├── operation/
@@ -167,7 +169,7 @@ flowchart TD
 
 ## 数据载体与检索查询
 
-一条消息从入口到分发，主要经由 `MessageInput`、`TaskRequest` 和 `CollectedOutput` 几个 frozen dataclass 传递。前两者描述输入和生成所需数据，一条发言送出或送审时需要的回复对象、审核展示快照和重试输入也都从 `TaskRequest` 取；`CollectedOutput` 是审核重试用的收集式入口（`collectOutput`）交回的结果。来源身份统一保存在 `MessageOrigin`，审核展示数据使用 `DisplayBlocks`。这些跨模块数据类集中定义在 `utils/llm/models.py`。
+一条消息从入口到分发，主要经由 `MessageInput`、`TaskRequest` 和 `CollectedOutput` 几个 frozen dataclass 传递。前两者描述输入和生成所需数据，一条发言送出或送审时需要的回复对象、审核展示快照和重试输入也都从 `TaskRequest` 取；`CollectedOutput` 是收集式入口（`collectOutput`，评估脚本用）交回的结果。来源身份统一保存在 `MessageOrigin`，审核展示数据使用 `DisplayBlocks`。这些跨模块数据类集中定义在 `utils/llm/models.py`。
 
 memory 使用独立的 `MemoryTurn` / `MemoryQuery` 检索契约；它们保留检索所需的当前消息、原始引用和审核反馈，不把检索输入混进展示字符串。
 
@@ -183,8 +185,8 @@ flowchart LR
     MI -. MemoryTurn .-> MQ[TaskRequest.memoryQuery]
     MQ --> C[buildConversationContext / retrieveMemoryContext]
     C --> G
-    R -. 审核重试复用 .-> RG[collectOutput：只收集不送出]
-    RG --> GR[CollectedOutput：合并后的回复与校验通过的记忆操作]
+    R -. 分叉重试复用 .-> FK[reviewRetry：ForkStart 分叉新任务跑真实能力]
+    FK --> G
 ```
 
 这些共享载体均为 `@dataclass(frozen=True, kw_only=True)`，以防字段顺序调整引发位置构造错位；frozen 则预防 in-flight 改写（需要更新字段时用 `dataclasses.replace`）。`MemoryTurn` 与 `MemoryQuery` 同样是不可变纯数据对象；反馈作为 `collectOutput` 的单次参数使用，不写回原始请求。
@@ -234,7 +236,7 @@ flowchart TD
     H -. 审核重试不使用展示文本 .-> J[TaskRequest]
 ```
 
-`displayOriginalMsg` 是给审核者阅读、日志记录用的展示文本，不作为重试的模型输入。回复审核项另外保存原始请求（键 `request`），后续重试从该请求重新生成。
+`displayOriginalMsg` 是给审核者阅读、日志记录用的展示文本，不作为重试的模型输入。回复审核项另外保存原始请求（键 `request`）与生成定位（键 `forkOf`，指向产生这条待审内容的任务与操作），后续分叉重试从这两者出发。
 
 ### `originalMsg` 的语义随端点变化
 
@@ -246,7 +248,7 @@ flowchart TD
 | memory 审核项 | **触发该记忆操作的用户消息**（不是 LLM 回复） |
 | `renderReviewCard(originalMsg, reply, ...)` 的参数 | 上面 reply 项的 originalMsg；有 `displayBlocks` 时只当退化兜底用 |
 
-`_retryReplyReview` 从审核项读取 `request` 并调用 `collectOutput`。`originalMsg` 仅用于审核展示和日志；它包含的人名前缀、图片标注不作为模型输入。缺少原始请求时，重试明确报错。
+`reviewRetry`（`utils/llm/review/actions.py`）从审核项读取 `request` 与 `forkOf`，经任务登记（`utils/llm/context/basis.py`，按 taskID 登记产生目标操作那次的模型输入，和与任务循环共用的操作记录列表）以目标操作为分叉点创建新任务：`forkContext` 复制父上下文到分叉点为止，模型输入直接复用并把重试意图块接在 user 内容尾部，新任务跑真实能力到结束。`originalMsg` 仅用于审核展示和日志；它包含的人名前缀、图片标注不作为模型输入。缺 `forkOf`、登记过期或目标记录已被压缩清理时，重试明确报错（用户可纠正），原审核项保持可批准/可取消。
 
 ---
 
@@ -289,7 +291,7 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 - 跑在 `asyncio.create_task` 中，与同步阶段断开
 - **`@handleTelegramErrors` 不生效**（装饰器只覆盖同步阶段），后台任务自行捕获并记录异常
 - `CancelledError` 必须重新 raise（让替换后的新任务能接管）
-- 状态卡是 on/off 模式的启动门槛：至少一位管理员收到卡才开始调用模型。`taskID` 在入口预生成，既是停止按钮的 callback 也是持久化任务记录的主键；审核重试复用旧请求但不传 `taskID`，自动拿到新 ID，不会撞库
+- 状态卡是 on/off 模式的启动门槛：至少一位管理员收到卡才开始调用模型。`taskID` 在入口预生成，既是停止按钮的 callback 也是持久化任务记录的主键；审核分叉重试同样预生成新 `taskID`（状态卡要先投递），与原任务不撞库
 - 模型至少成功响应过一次，才会新增 `addRateLimit(userID)` 冷却；输入准备出错或第一次模型请求就失败的不计入限制
 
 ### 步骤细节
@@ -300,10 +302,10 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 | 2 | `popPendingMessages(debounceKey)` | 取出有序 `MessageInput` 批次；空批次则返回 |
 | 3 | `getAutoMode()`、`getOperatorsWithPermission(Permission.LLM)` | 任务开始时读一次；一位管理员都没有时发提示（`_HINT_NO_OPS`）并结束，不调用模型，也不消费 one-shot 标记 |
 | 4 | 创建 `TaskRequest` | 保存消息批次；任一消息启用上下文或 one-shot 标记生效时加载上下文。展示原文和 `DisplayBlocks`（前缀只放图片标注）是它的派生属性，用到时再取 |
-| 5 | 生成 `taskID`、`_sendTaskStatusCards(...)` | on/off 模式向每位管理员投递任务启动状态卡（含触发消息预览与停止按钮）；一位都没送达时不调用模型，向触发方发提示（`_HINT_STATUS_FAIL`）并结束。console 模式不投卡，本地控制台即状态入口 |
+| 5 | 生成 `taskID`、`sendTaskStatusCards(...)` | on/off 模式向每位管理员投递任务启动状态卡（含触发消息预览与停止按钮）；一位都没送达时不调用模型，向触发方发提示（`_HINT_STATUS_FAIL`）并结束。console 模式不投卡，本地控制台即状态入口 |
 | 6 | `_sendTypingActionSafely(...)` | 尝试发送 typing 状态 |
-| 7 | `runRequest(request, capabilities=[...], taskID=taskID)` | 准备一次模型输入后进入操作循环；模型每输出一条发言、一个记忆操作或一个 reaction，循环就交给这里用 `makeSendingMessageCapability` / `makeSubmittingMemoryCapability` / `makeReactionCapability` 构造的三个能力：发言和记忆操作按 `autoMode` 直接送出或送审，reaction 直接生效，实际结果都交还模型 |
-| 8 | `_finalizeTaskStatusCards(...)` | 把状态卡改写为终态（结束原因、调用与操作统计，撤下停止按钮） |
+| 7 | `runRequest(request, capabilities=[...], taskID=taskID)` | 准备一次模型输入后进入操作循环；模型每输出一条发言、一个记忆操作或一个 reaction，循环就交给这里用 `makeDeliveryCapabilities` 组装的三个能力（`makeSendingMessageCapability` / `makeSubmittingMemoryCapability` / `makeReactionCapability`）：发言和记忆操作按 `autoMode` 直接送出或送审，reaction 直接生效，实际结果都交还模型 |
+| 8 | `finalizeTaskStatusCards(...)` | 把状态卡改写为终态（结束原因、调用与操作统计，撤下停止按钮） |
 | 9 | `addRateLimit(userID)` 与收尾 | 模型至少成功响应过一次才添加冷却；正常结束时不再有动作（模型一个操作都没输出就结束的，只记一条日志）；没能正常完成时记日志，并由 `_notifyAbnormalEnd` 向触发方发一句固定说明，每个任务最多一句 |
 
 ---
@@ -324,7 +326,11 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 
 获得执行权后，前序任务的持久化操作记录会渲染成 `<WORK_CONTEXT_HISTORY>` 扩展块注入模型输入（`ContextTier.LOW_TRUST`，容量上限 `LLM_CONTEXT_HISTORY_MAX_CHARS`，超限丢最旧）。块内格式与任务内 `<OPERATION_LOG>` 一致，内容经分隔符中和；记忆操作落盘时只剩定位字段，正文不会经此回流。历史读取失败不阻断任务：记 WARNING 后按无历史继续。
 
-审核后的批准、编辑与取消尚未写回操作记录。聊天按位置补新、审核分叉、compact、21 天清理和清空聊天时的联动清理仍待接入。（目标行为见[内部设计](internal/llm-message-action-loop.md)。）
+**审核分叉重试**：回复审核项携带 `forkOf`（分叉定位），重试以目标操作为分叉点创建新任务——`forkContext` 在复制事务内按操作身份（来源任务 + 序号）解析分叉点，复制父上下文到该处为止（解析与复制同事务，无压缩重排竞态窗口），模型输入直接复用并附重试意图块。任务登记（模型输入与操作记录）驻内存（`utils/llm/context/basis.py`），TTL 与审核条目对齐、超 32 条淘汰最旧，过期或被淘汰的卡片失去重试能力但不影响批准/取消/编辑。console/chatScreen 审核面的重试固定回 console 队列，不随运行期 `autoMode` 漂移。
+
+**工作上下文压缩（compact）**：每次调用模型前，输入字符量（system 消息 + 操作说明 + user 文本 + 操作记录渲染；图片的 base64 载荷不占文本容量，不计入）达到容量阈值（`contextInputCapacityChars`，未配置时 `LLM_COMPACT_DEFAULT_CAPACITY_CHARS=60000`；触发比 `LLM_COMPACT_TRIGGER_RATIO=0.8`）时，把操作记录前段交给一次摘要调用压成 `[前情摘要]`，尾部按 `LLM_COMPACT_KEEP_TAIL_RATIO=0.25` 保留原文。压缩是一条真实操作记录（`name="compact"`，摘要正文即操作结果），渲染与分叉语义和普通操作一致：计入任务记录与「操作 N 个」计数（状态卡与任务日志可见），序号由循环提前分配给压缩、新操作从它之后接续；持久层同事务删前段、插压缩行并把保留行重排连续。旧库已有的旧版摘要行读取时兼容渲染，无需迁移。摘要调用计入 16 次调用上限，只剩一次额度时不发起；没有记录可压（首轮且无继承记录）时也不进入压缩，不占额度；摘要调用失败或空返回时记 WARNING 降级继续，本任务不再尝试（提前分配的序号不回收，后续操作序号跳一号）。已被压缩清理的操作不能再作为分叉点。
+
+审核后的批准、编辑与取消尚未写回操作记录。聊天按位置补新、21 天清理和清空聊天时的联动清理仍待接入。（目标行为见[内部设计](internal/llm-message-action-loop.md)。）
 
 ---
 
@@ -438,13 +444,9 @@ LLM 输出习惯用 Markdown 排版，但 Telegram 原生只支持一小部分�
 
 ### 空生成兜底
 
-retry 按钮 / `:fb` 补充反馈成功返回但 `reply` 为空串时（重试用的 `collectOutput` 只收集发言，模型这次一条 `message` 操作都没有输出，合并出来的回复就是空的）：
+任何任务（含分叉重试产生的新任务）里，空的 `message` 操作过不了校验，会连同原因整批退回给模型；模型一个操作都不输出就结束时，只记一条任务完成日志（无操作时附原文），不提示触发方。
 
-- **不写回空 reply 到 `bot_data`**——旧回复保留，管理员可直接点「✅ 发送」发旧版或再试一次；
-- 卡片恢复为旧 reply + `⚠️ 重新生成是空的喵，再试一次吧` 后缀（`:fb` 的消息本身仍删除，标签已消费）；
-- 记 WARNING 日志（`LLM 审核重试生成为空` / `LLM 补充反馈重试生成为空`）。
-
-首次生成路径上，空的 `message` 操作过不了校验，会连同原因退回给模型；模型一个操作都不输出就结束时，只记一条任务完成日志（无操作时附原文），不提示触发方。
+分叉重试没有空回复特判：新任务的发言经真实能力走自己的新审核卡，新任务一条 `message` 操作都没产出时，原卡只收到分叉回执（新任务短码与终态），旧回复原样保留、仍可批准或取消。
 
 provider 层的截断提额重试（三个 provider 同款）则在**更早一层**拦截输出被截断的问题：响应被截断且无文本块时（Anthropic: `stop_reason=max_tokens` 仅 thinking block / openai: `finish_reason=length` 且 content 空 / gemini: `text=None`），提升 `max_tokens`（×2，封顶 `LLM_MAX_TOKENS_HARD_CAP`）原样重试一次；仍截断则抛错走错误提示路径。OpenAI 侧仅 `length`+空 触发——`stop`+空可能是模型有意空回，交给操作循环处理：输出里找不到操作块，这一批按格式不符退回给模型。
 
@@ -452,7 +454,7 @@ provider 层的截断提额重试（三个 provider 同款）则在**更早一�
 
 ## 上下文组织
 
-给 LLM 拼接完整对话上下文的逻辑写在 `contextBuilder.py`。上下文的组装顺序是反复调试后定下的最优结构，目的是解决弱模型在长上下文里模型遗漏用户当前提问的问题，不建议随便调换块顺序
+给 LLM 拼接完整对话上下文的逻辑写在 `backgroundBuilder.py`。上下文的组装顺序是反复调试后定下的最优结构，目的是解决弱模型在长上下文里模型遗漏用户当前提问的问题，不建议随便调换块顺序
 
 ### 块顺序与格式
 
@@ -522,7 +524,7 @@ provider 层的截断提额重试（三个 provider 同款）则在**更早一�
 
 ### 实现位置
 
-- 块顺序与 Query Reinforcement：`utils/llm/contextBuilder.py::buildConversationContext()`
+- 块顺序与 Query Reinforcement：`utils/llm/backgroundBuilder.py::buildConversationContext()`
 - 记忆候选读取：`utils/llm/memory/database.py::getMemoryCandidates()`
 - 记忆准入、融合与预算格式：`utils/llm/memory/retrieval.py::retrieveMemoryContext()` / `renderMemoryContext()`
 - 知识库块格式：`utils/llm/knowledge/database.py::buildKnowledgeContextBlock()`
@@ -545,7 +547,7 @@ provider 层的截断提额重试（三个 provider 同款）则在**更早一�
 
 在 `includeContext=True` 时，`buildConversationContext()` 只调用一次 `loadHistory()`；同一份已加载列表同时供历史块和 memory 的短历史查询使用。memory 查询会在这份列表内过滤 reaction、时间窗外/时间异常和与本轮 current/reply 完全重复的文本，再取末尾窗口，不为凑条数再次读库。`includeContext=False` 不读历史、不读 memory、不启动查询编码。
 
-`MemoryQuery` 随回复审核项保存。普通 retry 复用原始 turns 并重新读取当时可用的短历史；`:fb` 反馈通过 `dataclasses.replace()` 写入 `feedbackText` 后再生成。这样 retry/feedback 不需要从管理员展示串反解析，也不会丢失原始引用配对。
+`MemoryQuery` 随回复审核项携带的 `request` 原对象保存（快照不再冗余拷贝 `memoryQuery` / `includeContext` / `autoMode`）。分叉重试不重跑输入准备——模型输入复用产生原回复那次的快照，检索结果原样带入新任务；`:fb` 反馈不进 memory 查询，而是拼进重试意图块接在 user 内容尾部（原操作参数与反馈先中和结构分隔符）。这样 retry/feedback 不需要从管理员展示串反解析，也不会丢失原始引用配对。
 
 ### 运行时更新与管理
 
@@ -559,7 +561,7 @@ provider 层的截断提额重试（三个 provider 同款）则在**更早一�
 
 LLM 输出 `memory_action` 操作、想要新增 / 修改 / 删除记忆时，操作先经 `utils/llm/memory/action.py` 的 `validateAction` 校验，通过后走到 `utils/llm/capability/memory.py` 的 `submitMemoryAction` 做分发处理，区分自动通过和人工审核两条分支。这项能力只在带聊天上下文（`includeContext=True`）的任务里提供给模型。
 
-> 下表描述的是**首次生成路径**（`_runLLMPipeline` 里用 `makeSubmittingMemoryCapability` 构造的记忆能力调用，在 `respectAutoApprove=True` 的情况下）。retry / `:fb` 补充反馈路径经 `_makeTelegramDispatcher` 闭包通过 `respectAutoApprove=False`——此处是**有意不读 `memoryAutoApprove` 的，产出的记忆操作始终需要审核**，因为管理员得看过新回复才能定夺。
+> 下表描述的是**首次生成路径**（`_runLLMPipeline` 里用 `makeSubmittingMemoryCapability` 构造的记忆能力调用，在 `respectAutoApprove=True` 的情况下）。分叉重试路径（`reviewRetry`）构造记忆能力时固定 `respectAutoApprove=False`——**有意不读 `memoryAutoApprove`，产出的记忆操作始终需要审核**，因为管理员得看过新回复才能定夺。
 
 | 条件 | 行为 |
 |------|------|

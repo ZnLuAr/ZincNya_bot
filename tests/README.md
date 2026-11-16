@@ -47,7 +47,7 @@ tests/
 ├── utils/
 │   ├── afc/                 # AFC 框架（registry/executor/contextBuilder/capability/toolManager + tools）
 │   ├── core/                # 基础设施（logger/errorHandler/database/resourceManager）
-│   ├── llm/                 # LLM 模块（client/operation/capability/review/memory/knowledge/contextBuilder/config 等）
+│   ├── llm/                 # LLM 模块（client/operation/capability/review/memory/knowledge/backgroundBuilder/config 等）
 │   ├── todos/               # 待办事项（database/reminder/tgRender/utils）
 │   ├── nyaQuoteManager/     # 语录管理
 │   ├── whitelistManager/    # 白名单管理

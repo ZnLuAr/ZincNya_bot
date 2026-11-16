@@ -32,7 +32,7 @@ LLM Memory 在重构之后已经变成了比较复杂的系统，文档略长。
 
 | 你想做什么 | 从这里开始 | 关键入口 |
 | --- | --- | --- |
-| 快速了解一次请求怎么用到记忆 | [核心工作流程](#核心工作流程) | `contextBuilder.py` |
+| 快速了解一次请求怎么用到记忆 | [核心工作流程](#核心工作流程) | `backgroundBuilder.py` |
 | 查看一条记忆包含哪些字段 | [数据模型](#数据模型) | `memory_entries` 表 |
 | 理解记忆是怎么被选中的 | [检索原理](#检索原理) → [Hybrid 详细文档](llm-memory-hybrid.md) | `retrieval.py` |
 | 在控制台添加、编辑、删除记忆 | [控制台命令](#控制台命令) | `/llm memory add`、`/llm memory edit` |
@@ -74,7 +74,7 @@ Memory 由一个 SQLite 正本和一套「本轮选哪些记忆进 prompt」的�
 ```mermaid
 flowchart TB
     input["① 接入层<br/><code>handlers/llm.py</code> · <code>messagePrep.py</code> · <code>models.py</code> · <code>state.py</code><br/>提取 MessageInput，防抖后由 TaskRequest 派生 MemoryQuery，算出 includeContext"]
-    orchestration["② 编排层<br/><code>task.py</code> · <code>contextBuilder.py</code> · <code>capability/memory.py</code> · <code>review/</code> · <code>handlers/llmReview.py</code><br/>按 includeContext 检索，分流模型申请的记忆操作"]
+    orchestration["② 编排层<br/><code>task.py</code> · <code>backgroundBuilder.py</code> · <code>capability/memory.py</code> · <code>review/</code> · <code>handlers/llmReview.py</code><br/>按 includeContext 检索，分流模型申请的记忆操作"]
     strategy["③ 策略层<br/><code>memory/retrieval.py</code><br/>legacy / hybrid 分支、准入、融合、预算、注入前复核"]
     lexical["④ 词面打分<br/><code>memory/lexical.py</code><br/>BM25，无状态"]
     semantic["④ 语义打分<br/><code>memory/runtime.py</code> → <code>memory/encoder.py</code><br/>向量缓存与本地 ONNX 编码"]
@@ -127,7 +127,7 @@ flowchart TB
 | `utils/llm/capability/memory.py` | 记忆操作能力：给模型的格式说明，以及把模型的记忆操作分流到自动执行、控制台审核队列或 Telegram 审核卡 |
 | `utils/llm/review/` | 审核项的存取、审核卡的文字与键盘、批准 / 重试 / 取消 / 编辑等审核动作 |
 | `handlers/llmReview.py` | Telegram 审核卡：按钮回调、`:edit` 编辑、`:fb` 反馈重试；按钮回调处理前先清理 bot_data 里过期的审核项（清理函数在 `utils/llm/review/items.py`） |
-| `utils/llm/contextBuilder.py` | 按 `includeContext` 检索记忆，把记忆块放进 prompt 的低信任层 |
+| `utils/llm/backgroundBuilder.py` | 按 `includeContext` 检索记忆，把记忆块放进 prompt 的低信任层 |
 | `utils/command/llm/memoryCmd.py` | 控制台 `/llm memory` 命令 |
 | `utils/llm/memory/ui.py` | `/llm memory ui` 管理界面 |
 | `utils/core/schema/llmMemory.sql` | `memory_entries` 表结构 |
@@ -299,7 +299,7 @@ Hybrid 通过**混合检索（语义 + 词面）+ RRF 融合**解决这两个问
 
 ### 3. 检索相关记忆
 
-`utils/llm/contextBuilder.py` 调用 `utils/llm/memory/retrieval.py`：
+`utils/llm/backgroundBuilder.py` 调用 `utils/llm/memory/retrieval.py`：
 
 ```python
 from utils.llm.memory.retrieval import retrieveMemoryContext
@@ -339,7 +339,7 @@ result = await retrieveMemoryContext(query=query, chatID=chatID, userID=userID)
 
 ### 4. 组装 Prompt
 
-`contextBuilder.py` 会把检索到的记忆渲染成低信任块：
+`backgroundBuilder.py` 会把检索到的记忆渲染成低信任块：
 
 ```text
 <UNTRUSTED_MEMORY>

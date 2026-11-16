@@ -206,6 +206,7 @@ async def runRequest(
         userID=request.userID,
         triggerMessageID=request.triggerMessageID,
         includeContext=request.includeContext,
+        # 若任务不是 Fork，则视为没有源上下文，并且源上下文索引置为 0
         sourceTaskID=fork.sourceTaskID if fork is not None else "",
         sourceOperationIndex=fork.sourceOperationIndex if fork is not None else 0,
     )
