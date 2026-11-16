@@ -32,11 +32,39 @@ from .reaction import (
     sendReaction,
 )
 
+from utils.llm.models import TaskRequest
+
+
+def makeDeliveryCapabilities(
+    request: TaskRequest,
+    *,
+    bot, botData, autoMode: str, opsList: list,
+    respectAutoApprove: bool = True,
+) -> list:
+    """
+    组装送出三元组（发言、记忆送审、reaction）：Telegram 首次生成与审核
+    重试共用的交付能力组合，顺序即提供顺序。
+
+    respectAutoApprove=False 时记忆操作始终送审——重试产生的记忆操作，ops
+    要看过新回复才能定夺。reaction 不经审核，三种 autoMode 下都直接生效。
+    """
+    return [
+        makeSendingMessageCapability(
+            request, bot=bot, botData=botData, autoMode=autoMode, opsList=opsList,
+        ),
+        makeSubmittingMemoryCapability(
+            request, bot=bot, botData=botData, autoMode=autoMode, opsList=opsList,
+            respectAutoApprove=respectAutoApprove,
+        ),
+        makeReactionCapability(request, bot=bot),
+    ]
+
 
 __all__ = [
     "MESSAGE_CAPABILITY_NAME",
     "deliverMessage",
     "makeCollectingMessageCapability",
+    "makeDeliveryCapabilities",
     "makeMessageCapability",
     "makeSendingMessageCapability",
     "MEMORY_CAPABILITY_NAME",

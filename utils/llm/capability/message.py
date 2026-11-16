@@ -24,8 +24,8 @@ from utils.llm.models import TaskRequest
 from utils.llm.operation.types import (
     Capability, Operation, OperationResult, OperationStatus, TaskInfo,
 )
-from utils.llm.review.cards import buildProgressLine, renderReviewCard
-from utils.llm.review.items import addReviewItem, putReplyReview
+from utils.llm.review.cards import buildForkSourceLine, buildProgressLine, renderReviewCard
+from utils.llm.review.items import addReviewItem, makeForkRef, putReplyReview
 from utils.telegramHelpers import sendLLMReply
 
 
@@ -106,6 +106,8 @@ def makeSendingMessageCapability(
         return await deliverMessage(
             text, request=request, bot=bot, botData=botData, autoMode=autoMode, opsList=opsList,
             progressLine=progressLine,
+            forkOf=makeForkRef(task, operation),
+            sourceLine=buildForkSourceLine(task.sourceTaskID, task.sourceOperationIndex),
         )
 
     return makeMessageCapability(_deliver)
@@ -136,6 +138,8 @@ async def deliverMessage(
     autoMode: str,
     opsList: list,
     progressLine: str = "",
+    forkOf: dict | None = None,
+    sourceLine: str = "",
 ) -> OperationResult:
     """
     按 autoMode 直接发送或送审一条发言，交回实际结果。
@@ -147,6 +151,8 @@ async def deliverMessage(
         autoMode: "on" / "off" / "console"
         opsList: 有 LLM 权限的 ops；三种模式都要求非空，入口在调用模型前已经检查过
         progressLine: 审核卡的任务进度行（buildProgressLine 的产出；重试路径不传）
+        forkOf: 审核项的分叉定位（makeForkRef 的产出；on 模式不送审，无用途）
+        sourceLine: 审核卡的分叉来源行（buildForkSourceLine 的产出；非分叉任务为空串）
 
     Telegram 明确拒绝（BadRequest / Forbidden）记失败；超时记结果不确定；其余网络错误
     在 on 模式下等待后重发一次，审核模式记结果不确定。其他异常不在这里处理，
@@ -165,10 +171,10 @@ async def deliverMessage(
         elif autoMode == "off":
             await _sendReviewCards(
                 text, request=request, bot=bot, botData=botData, opsList=opsList,
-                progressLine=progressLine,
+                progressLine=progressLine, forkOf=forkOf, sourceLine=sourceLine,
             )
         else:
-            await _queueForConsole(text, request=request, bot=bot, opsID=opsList[0])
+            await _queueForConsole(text, request=request, bot=bot, opsID=opsList[0], forkOf=forkOf)
 
     except (NetworkError, Forbidden) as e:
         await logAction("System", f"LLM 分发回复出错：{origin.chatID}", f"{type(e).__name__}: {e}", LogLevel.WARNING, LogChildType.WITH_ONE_CHILD)
@@ -231,7 +237,10 @@ async def _sendDirectly(text: str, *, request: TaskRequest, bot) -> None:
     await logAction("System", "", f"生成的消息：{text}", LogLevel.INFO, LogChildType.LAST_CHILD)
 
 
-async def _sendReviewCards(text: str, *, request: TaskRequest, bot, botData: dict, opsList: list, progressLine: str = "") -> None:
+async def _sendReviewCards(
+    text: str, *, request: TaskRequest, bot, botData: dict, opsList: list,
+    progressLine: str = "", forkOf: dict | None = None, sourceLine: str = "",
+) -> None:
     """
     off：给每位 ops 发一张审核卡。
 
@@ -245,7 +254,7 @@ async def _sendReviewCards(text: str, *, request: TaskRequest, bot, botData: dic
         try:
             await _sendReviewCard(
                 text, request=request, bot=bot, botData=botData, opsID=int(opsID),
-                progressLine=progressLine,
+                progressLine=progressLine, forkOf=forkOf, sourceLine=sourceLine,
             )
             delivered += 1
         except Exception as e:
@@ -263,7 +272,10 @@ async def _sendReviewCards(text: str, *, request: TaskRequest, bot, botData: dic
     await logAction("System", "", f"生成的消息：{text}", LogLevel.INFO, LogChildType.LAST_CHILD)
 
 
-async def _sendReviewCard(text: str, *, request: TaskRequest, bot, botData: dict, opsID: int, progressLine: str = "") -> None:
+async def _sendReviewCard(
+    text: str, *, request: TaskRequest, bot, botData: dict, opsID: int,
+    progressLine: str = "", forkOf: dict | None = None, sourceLine: str = "",
+) -> None:
     """给一位 ops 发审核卡（带 inline keyboard），并把审核项存进 bot_data。"""
     origin = request.origin
     originalMsg = request.displayOriginalMsg
@@ -271,7 +283,8 @@ async def _sendReviewCard(text: str, *, request: TaskRequest, bot, botData: dict
 
     # 一次发送带 keyboard（callback_data 不含 msgID，无需先发再改）
     cardText, markup = renderReviewCard(
-        originalMsg, text, origin.chatID, displayBlocks=displayBlocks, progressLine=progressLine,
+        originalMsg, text, origin.chatID, displayBlocks=displayBlocks,
+        progressLine=progressLine, forkSourceLine=sourceLine,
     )
     sent = await bot.send_message(chat_id=opsID, text=cardText, reply_markup=markup, parse_mode="HTML")
 
@@ -284,15 +297,13 @@ async def _sendReviewCard(text: str, *, request: TaskRequest, bot, botData: dict
         opsID=opsID,
         triggerMsgID=origin.messageID,
         userID=origin.userID,
-        includeContext=request.includeContext,
-        autoMode="off",
         displayBlocks=displayBlocks,
-        memoryQuery=request.memoryQuery,
         request=request,
+        forkOf=forkOf,
     )
 
 
-async def _queueForConsole(text: str, *, request: TaskRequest, bot, opsID) -> None:
+async def _queueForConsole(text: str, *, request: TaskRequest, bot, opsID, forkOf: dict | None = None) -> None:
     """console：加入控制台审核队列。"""
     origin = request.origin
     addReviewItem(
@@ -302,10 +313,9 @@ async def _queueForConsole(text: str, *, request: TaskRequest, bot, opsID) -> No
         reply=text,
         opsID=opsID,
         userID=origin.userID,
-        includeContext=request.includeContext,
         displayBlocks=request.displayBlocks,
-        memoryQuery=request.memoryQuery,
         request=request,
+        forkOf=forkOf,
     )
     await _markUnderReview(bot, request)
     await logAction("System", f"LLM 生成内容等待控制台审核：@{origin.sender}（{origin.chatID}）", f"原文：{request.displayOriginalMsg}", LogLevel.INFO, LogChildType.WITH_CHILD)

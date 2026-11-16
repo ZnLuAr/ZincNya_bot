@@ -398,6 +398,8 @@ async def test_sendingMessageCapabilityHandsRequestToDeliverMessage(monkeypatch)
     deliver.assert_awaited_once_with(
         "你好喵", request=request, bot=bot, botData=botData, autoMode="off", opsList=opsList,
         progressLine="任务 t1\n模型调用 1/16 次 · 操作 #1",
+        forkOf={"taskID": "t1", "contextID": "", "operationIndex": 1, "modelCall": 1},
+        sourceLine="",
     )
     assert deliver.await_args.kwargs["request"] is request
     assert deliver.await_args.kwargs["botData"] is botData
@@ -595,10 +597,7 @@ class TestDeliverMessage:
             assert entry["opsID"] == opsID
             assert entry["triggerMsgID"] == _TRIGGER_MSG_ID
             assert entry["userID"] == _USER_ID
-            assert entry["includeContext"] is True
-            assert entry["autoMode"] == "off"
             assert entry["displayBlocks"] == request.displayBlocks
-            assert entry["memoryQuery"] == MemoryQuery(turns=(turn,))
             assert entry["request"] is request
             assert botData[editIndexKey(reviewMsgID)] == key
 
@@ -712,10 +711,9 @@ class TestDeliverMessage:
             reply=_REPLY_TEXT,
             opsID="9",
             userID=_USER_ID,
-            includeContext=False,
             displayBlocks=request.displayBlocks,
-            memoryQuery=MemoryQuery(turns=(turn,)),
             request=request,
+            forkOf=None,
         )
         assert mockAdd.call_args.kwargs["request"] is request
         _assertMarkedUnderReview(bot)

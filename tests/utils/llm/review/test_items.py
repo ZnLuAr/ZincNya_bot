@@ -74,7 +74,7 @@ def _seedReply(botData: dict, *, chatID, reviewMsgID, createdAt: float) -> str:
     """经 putReplyReview 写入一条回复审核项，再把 createdAt 改成指定时间。"""
     key = putReplyReview(
         botData, chatID=chatID, reviewMsgID=reviewMsgID, reply="回复", originalMsg="原文",
-        opsID=123, triggerMsgID=9, userID=42, includeContext=False,
+        opsID=123, triggerMsgID=9, userID=42,
     )
     botData[key]["createdAt"] = createdAt
     return key
@@ -158,13 +158,11 @@ class TestConsoleReviewItems:
 
     def test_reply_item_fields(self):
         request = _request()
-        memoryQuery = request.memoryQuery
         blocks = DisplayBlocks(pairs=[{"replyLine": "", "currentText": "问题"}])
 
         item = makeReplyReviewItem(
             chatID="456", messageID=9, originalMsg="原文", reply="回复", opsID="123",
-            userID=42, includeContext=True, displayBlocks=blocks,
-            memoryQuery=memoryQuery, request=request,
+            userID=42, displayBlocks=blocks, request=request,
         )
 
         assert item == {
@@ -175,10 +173,9 @@ class TestConsoleReviewItems:
             "reply": "回复",
             "opsID": "123",
             "userID": "42",          # 入队时转成字符串
-            "includeContext": True,
             "displayBlocks": blocks,
-            "memoryQuery": memoryQuery,
             "request": request,
+            "forkOf": None,
         }
         assert item["request"] is request
 
@@ -188,24 +185,33 @@ class TestConsoleReviewItems:
         )
 
         assert item["userID"] is None
-        assert item["includeContext"] is False
         assert item["displayBlocks"] is None
-        assert item["memoryQuery"] is None
         assert item["request"] is None
+        assert item["forkOf"] is None
+
+    def test_reply_item_keeps_forkof_verbatim(self):
+        """分叉定位原样落位：重试入口按四键找回目标操作，不重写不清洗。"""
+        forkOf = {"taskID": "t-1", "contextID": "ctx-9", "operationIndex": 2, "modelCall": 1}
+
+        item = makeReplyReviewItem(
+            chatID="456", messageID=9, originalMsg="原文", reply="回复", opsID="123", forkOf=forkOf,
+        )
+
+        assert item["forkOf"] is forkOf
 
     def test_add_review_item_enqueues_reply_item(self, reviewQueue):
         request = _request()
 
         addReviewItem(
             chatID="456", messageID=9, originalMsg="原文", reply="回复", opsID="123",
-            userID=42, includeContext=True, request=request,
+            userID=42, request=request,
         )
 
         assert reviewQueue.qsize() == 1
         item = reviewQueue.get_nowait()
         assert item == makeReplyReviewItem(
             chatID="456", messageID=9, originalMsg="原文", reply="回复", opsID="123",
-            userID=42, includeContext=True, request=request,
+            userID=42, request=request,
         )
         assert item["request"] is request
 
@@ -307,10 +313,11 @@ class TestReviewItemAbilities:
         assert canEditReviewItem(item) is expected
 
     @pytest.mark.parametrize("item, expected", [
-        ({"kind": "reply"}, True),
-        ({}, True),
-        ({"kind": "memory", "action": {"action": "add"}}, False),
-        ({"kind": "other"}, False),
+        ({"kind": "reply", "forkOf": {"taskID": "t"}}, True),
+        ({}, False),                                             # 无生成定位不可分叉
+        ({"kind": "reply"}, False),                              # 旧格式审核项缺 forkOf
+        ({"kind": "memory", "action": {"action": "add"}, "forkOf": {"taskID": "t"}}, False),
+        ({"kind": "other", "forkOf": {"taskID": "t"}}, False),
     ])
     def test_can_retry(self, item, expected):
         assert canRetryReviewItem(item) is expected
@@ -340,14 +347,12 @@ class TestPutReplyReview:
     def test_stores_entry_and_reverse_index(self):
         botData = {}
         request = _request()
-        memoryQuery = MemoryQuery(turns=(MemoryTurn(currentText="问题"),))
         blocks = DisplayBlocks(pairs=[{"replyLine": "", "currentText": "问题"}])
 
         before = time.time()
         key = putReplyReview(
             botData, chatID="456", reviewMsgID=321, reply="回复", originalMsg="原文",
-            opsID=123, triggerMsgID=9, userID=42, includeContext=True, autoMode="off",
-            displayBlocks=blocks, memoryQuery=memoryQuery, request=request,
+            opsID=123, triggerMsgID=9, userID=42, displayBlocks=blocks, request=request,
         )
         after = time.time()
 
@@ -364,28 +369,24 @@ class TestPutReplyReview:
             "opsID": 123,
             "triggerMsgID": 9,
             "userID": 42,
-            "includeContext": True,
-            "autoMode": "off",
             "displayBlocks": blocks,
-            "memoryQuery": memoryQuery,
             "request": request,
+            "forkOf": None,
         }
         assert botData[key]["request"] is request
-        assert botData[key]["memoryQuery"] is memoryQuery
 
     def test_optional_fields_default_to_none(self):
         botData = {}
 
         key = putReplyReview(
             botData, chatID=456, reviewMsgID=321, reply="回复", originalMsg="原文",
-            opsID=123, triggerMsgID=9, userID=42, includeContext=False,
+            opsID=123, triggerMsgID=9, userID=42,
         )
 
         entry = botData[key]
-        assert entry["autoMode"] is None
         assert entry["displayBlocks"] is None
-        assert entry["memoryQuery"] is None
         assert entry["request"] is None
+        assert entry["forkOf"] is None
 
 
 class TestPutMemoryReview:

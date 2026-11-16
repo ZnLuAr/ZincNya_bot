@@ -12,7 +12,14 @@ from telegram import InlineKeyboardMarkup
 from config import LLM_TASK_MAX_MODEL_CALLS
 
 from utils.llm.models import DisplayBlocks
-from utils.llm.review.cards import buildProgressLine, renderMemoryReviewCard, renderReviewCard
+from utils.llm.operation.types import TaskOutcome, TaskStatus
+from utils.llm.review.cards import (
+    buildForkSourceLine,
+    buildProgressLine,
+    formatForkOutcome,
+    renderMemoryReviewCard,
+    renderReviewCard,
+)
 
 
 
@@ -101,6 +108,30 @@ class TestBuildProgressLine:
         assert buildProgressLine("t1", 2, 3) == (
             f"任务 t1\n模型调用 2/{LLM_TASK_MAX_MODEL_CALLS} 次 · 操作 #3"
         )
+
+
+class TestBuildForkSourceLine:
+
+    def test_empty_source_returns_empty_string(self):
+        """非分叉任务没有来源行：审核卡不出现分叉区块"""
+        assert buildForkSourceLine("", 0) == ""
+
+    def test_fork_source_names_task_and_operation(self):
+        assert buildForkSourceLine("t-9", 2) == "分叉自 任务 t-9 · 操作 #2"
+
+
+class TestFormatForkOutcome:
+
+    def test_phrase_carries_short_id_and_label(self):
+        outcome = TaskOutcome(status=TaskStatus.COMPLETED, taskID="12345678-90ab-cdef")
+
+        assert formatForkOutcome(outcome) == "新任务 12345678（已完成）"
+
+    def test_limit_reached_label_matches_camel_status_value(self):
+        """键是 TaskStatus 的驼峰 value（limitReached），不是下划线写法"""
+        outcome = TaskOutcome(status=TaskStatus.LIMIT_REACHED, taskID="12345678-xxxx")
+
+        assert formatForkOutcome(outcome) == "新任务 12345678（达到调用上限）"
 
 
 

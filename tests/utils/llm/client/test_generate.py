@@ -3,7 +3,8 @@ tests/utils/llm/client/test_generate.py
 
 测试一个任务的模型输入准备与单次模型请求（utils/llm/client/_generate.py）：
     - _buildSystemMessages：人设 + guardrails（+ 反馈指令）
-    - prepareModelInput：system messages、上下文构建参数、图片的单调用 / 双调用
+    - prepareModelInput：system messages、上下文构建参数、补充反馈的拼接、
+      图片的单调用 / 双调用
     - requestModelOutput：操作说明与操作记录的拼接位置，且不修改传入的 ModelInput
 """
 
@@ -16,8 +17,8 @@ from utils.llm.client import _generate as generateModule
 from utils.llm.client._generate import (
     ModelInput,
     _IMAGE_FAILED_BLOCK,
-    _appendToUserContent,
     _buildSystemMessages,
+    appendToUserContent,
     prepareModelInput,
     requestModelOutput,
 )
@@ -194,6 +195,35 @@ class TestPrepareModelInput:
         assert kwargs["memoryQuery"] is memoryQuery
         assert extraBlocks == [(ContextTier.TOOLS, "工具", "工具说明")]
 
+    async def test_feedback_appends_to_message_and_memory_query(self, prepareEnv):
+        """非空反馈去首尾空白后接在用户消息尾部进入上下文构建，并写入记忆查询"""
+        memoryQuery = MemoryQuery(
+            turns=(MemoryTurn(currentText="当前", replyText="引用"),),
+        )
+
+        await prepareModelInput(
+            "当前",
+            "chat",
+            includeContext=True,
+            memoryQuery=memoryQuery,
+            feedback="  补充条件  ",
+        )
+
+        kwargs = prepareEnv.buildContext.await_args.kwargs
+        assert kwargs["userMessage"] == "当前\n\n[背景信息补充：补充条件]"
+        assert kwargs["memoryQuery"] == MemoryQuery(
+            turns=memoryQuery.turns, feedbackText="补充条件",
+        )
+        assert memoryQuery.feedbackText == ""
+
+    async def test_blank_feedback_leaves_message_unchanged(self, prepareEnv):
+        """空白反馈不追加任何内容；没有记忆查询时也不构造"""
+        await prepareModelInput("当前", "chat", feedback="   ")
+
+        kwargs = prepareEnv.buildContext.await_args.kwargs
+        assert kwargs["userMessage"] == "当前"
+        assert kwargs["memoryQuery"] is None
+
     async def test_preparation_does_not_request_main_model(self, prepareEnv):
         """准备阶段不请求主模型；纯文本时也不做图片描述"""
         await prepareModelInput("当前", "chat", includeContext=True)
@@ -324,14 +354,14 @@ class TestRequestModelOutput:
 
 
 class TestAppendToUserContent:
-    """_appendToUserContent：操作记录接到 user 内容的文字部分之后"""
+    """appendToUserContent：操作记录接到 user 内容的文字部分之后"""
 
     @pytest.mark.parametrize("userContent", [
         "context",
         [{"type": "text", "text": "context"}],
     ])
     def test_empty_appendix_returns_content_unchanged(self, userContent):
-        assert _appendToUserContent(userContent, "") is userContent
+        assert appendToUserContent(userContent, "") is userContent
 
     def test_only_last_text_item_is_extended(self):
         userContent = [
@@ -340,7 +370,7 @@ class TestAppendToUserContent:
             {"type": "text", "text": "context"},
         ]
 
-        result = _appendToUserContent(userContent, "操作记录")
+        result = appendToUserContent(userContent, "操作记录")
 
         assert result is not userContent
         assert result[0] == {"type": "text", "text": "前置文字"}
@@ -352,7 +382,7 @@ class TestAppendToUserContent:
         image = {"type": "image_base64", "data": "aW1hZ2UtMQ==", "mimeType": "image/jpeg"}
         userContent = [image]
 
-        result = _appendToUserContent(userContent, "操作记录")
+        result = appendToUserContent(userContent, "操作记录")
 
         assert result == [image, {"type": "text", "text": "操作记录"}]
         assert userContent == [image]

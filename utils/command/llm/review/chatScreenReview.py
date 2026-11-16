@@ -19,9 +19,9 @@ from utils.llm.review.actions import (
     reviewCancel,
     reviewEditSubmit,
     reviewRetry,
-    reviewRetryWithFeedback,
     reviewSend,
 )
+from utils.llm.review.cards import formatForkOutcome
 from utils.llm.review.items import canEditReviewItem, canRetryReviewItem
 from utils.llm.state import getReviewQueue
 
@@ -84,8 +84,15 @@ async def handleChatScreenReviewCommand(command: str, bot, ui) -> dict | None:
             return None
 
         try:
-            newQueueItem = await reviewRetry(item)
-            queue.put_nowait(newQueueItem)
+            outcome = await reviewRetry(
+                item,
+                bot=bot, botData={},
+                autoMode="console", opsList=[item["opsID"]],
+                logLabel="chatScreen retry",
+            )
+            # 原项放回队列保持可批准 / 取消；分叉任务的新发言自行入队
+            queue.put_nowait(item)
+            ui.showStatus(f" 已分叉 → {formatForkOutcome(outcome)}")
         except Exception as e:
             queue.put_nowait(item)
             ui.showStatus(f" LLM 消息生成重试失败喵：{e}")
@@ -109,13 +116,14 @@ async def handleChatScreenReviewCommand(command: str, bot, ui) -> dict | None:
 
 
 
-async def handleChatScreenEditSubmit(editItem: dict, editedText: str, ui) -> None:
+async def handleChatScreenEditSubmit(editItem: dict, editedText: str, bot, ui) -> None:
     """
     chatScreen 编辑模式提交处理。
 
     参数:
         editItem: 正在编辑的审核项（可能是裸 item，或 {"_mode":"retry_feedback","item":...}）
         editedText: 用户编辑后的文本
+        bot: Telegram Bot 实例（补充反馈分叉重试送审时使用）
         ui: ChatScreenApp 实例
     """
     queue = getReviewQueue()
@@ -126,9 +134,15 @@ async def handleChatScreenEditSubmit(editItem: dict, editedText: str, ui) -> Non
         feedback = editedText.rstrip('\n')
         if feedback.strip():
             try:
-                newItem = await reviewRetryWithFeedback(item, feedback)
-                queue.put_nowait(newItem)
-                ui.showStatus(" 已重新生成喵")
+                outcome = await reviewRetry(
+                    item,
+                    bot=bot, botData={},
+                    autoMode="console", opsList=[item["opsID"]],
+                    feedback=feedback,
+                    logLabel="chatScreen feedback retry",
+                )
+                queue.put_nowait(item)
+                ui.showStatus(f" 已分叉 → {formatForkOutcome(outcome)}")
             except Exception as e:
                 queue.put_nowait(item)
                 ui.showStatus(f" 重试失败喵：{e}")

@@ -38,9 +38,10 @@ class MemoryTurn:
 class MemoryQuery:
     """
     一次「该召回哪些记忆」提问的完整内容，构造后不可变。
+    可以看作是给模型执行记忆操作所需的完整上下文。
 
-    由 messagePrep 从本轮防抖消息组装，随请求传到 contextBuilder 的
-    检索入口；retry 会复用其中的 turns，contextBuilder 则用本次共享的
+    由 messagePrep 从本轮防抖消息组装，随请求传到 backgroundBuilder 的
+    检索入口；retry 会复用其中的 turns，backgroundBuilder 则用本次共享的
     history 快照替换 history；:fb 会创建只在该次生成使用的副本。三个
     字段的分工：
 

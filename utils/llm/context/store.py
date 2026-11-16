@@ -10,6 +10,8 @@ from utils.core.database import Database
 from utils.core.logger import logSystemEvent, LogLevel
 from utils.core.schema import loadSchema
 
+from utils.llm.operation.types import COMPACT_OPERATION_NAME
+
 
 
 
@@ -35,7 +37,6 @@ class _StateConflict(ContextStorageError):
 
 class ContextStore:
     """以实例锁和 SQLite 事务串行保存记录，实例由应用状态管理器持有。"""
-
 
     def __init__(self, db: Database):
         self._db = db
@@ -322,24 +323,46 @@ class ContextStore:
         return await self._run(lambda: self._db.run(read))
 
 
-    async def forkContext(self, contextID, position) -> str:
-        """复制指定位置及之前的完整记录；位置 0 表示从空上下文分叉。"""
+    async def hasOperation(self, contextID, taskID, operationIndex) -> bool:
+        """查一个操作是否仍在上下文中（被压缩清理后返回 False）；供分叉重试前预检。"""
+        def find(conn):
+            conn.execute("BEGIN")
+            self._context(conn, contextID)
+            return conn.execute(
+                "SELECT 1 FROM records WHERE contextID=? AND taskID=? AND operationIndex=?",
+                (contextID, taskID, operationIndex),
+            ).fetchone() is not None
+
+        return await self._run(lambda: self._db.run(find))
+
+
+    async def forkContext(self, contextID, sourceTaskID, sourceOperationIndex) -> str:
+        """
+        以目标操作为分叉点创建子上下文：复制该操作及之前的完整记录。
+
+        分叉点按 (sourceTaskID, sourceOperationIndex) 在事务内解析成行位置再复制，
+        解析与复制之间不存在可被压缩重排插入的窗口。目标操作不存在（含已被
+        压缩清理）时抛 _StateConflict。
+        """
         def fork(conn):
             self._transaction(conn)
             parent = self._context(conn, contextID)
-            if type(position) is not int or position < 0:
-                raise _StateConflict("分叉位置必须是非负整数")
-            if position and conn.execute(
-                "SELECT 1 FROM records WHERE contextID=? AND position=?", (contextID, position),
-            ).fetchone() is None:
-                raise _StateConflict("分叉位置不存在")
+            if type(sourceOperationIndex) is not int or sourceOperationIndex < 1:
+                raise _StateConflict("分叉操作序号必须是正整数")
+            row = conn.execute(
+                "SELECT position FROM records WHERE contextID=? AND taskID=? AND operationIndex=?",
+                (contextID, sourceTaskID, sourceOperationIndex),
+            ).fetchone()
+            if row is None:
+                raise _StateConflict("分叉操作不存在（可能已被压缩清理）")
+            position = row["position"]
             rows = conn.execute(
                 "SELECT * FROM records WHERE contextID=? AND position<=? ORDER BY position",
                 (contextID, position),
             ).fetchall()
             if len(rows) != position:
                 raise ContextStorageError("工作上下文记录位置不连续")
-            # 校验快照内容，数据损坏时回滚整个分叉。
+            # 逐行解密校验内容，数据损坏时回滚整个分叉。
             for row in rows:
                 self._decode(row["content"])
             childID = str(uuid4())
@@ -369,3 +392,60 @@ class ContextStore:
             conn.execute("DELETE FROM contexts WHERE contextID=?", (contextID,))
 
         await self._run(lambda: self._db.run(delete), write=True)
+
+
+    async def compactContext(self, contextID, taskID, operationIndex, keepFromPosition, summaryText: str) -> None:
+        """
+        删除保留位置之前的记录，插入压缩操作记录并把保留记录重排为连续位置。
+
+        压缩是一条真实操作记录：归属 taskID 的运行中任务、operationIndex 为该
+        任务内的全新序号，content 结构与普通操作行一致（name=COMPACT_OPERATION_NAME，
+        摘要正文即操作结果）。单事务内先取全部保留行再整体替换：content 沿用
+        原加密 blob 直接复制，不重新加解密。运行中任务已提交的记录同样被压缩
+        （本任务此后的操作以新 operationIndex 追加，position 接续重排后的尾部）。
+        """
+        def compact(conn):
+            self._transaction(conn)
+            self._context(conn, contextID)
+            self._task(conn, contextID, taskID)
+            if type(operationIndex) is not int or operationIndex < 1:
+                raise _StateConflict("操作序号必须是正整数")
+            if conn.execute(
+                "SELECT 1 FROM records WHERE contextID=? AND taskID=? AND operationIndex=?",
+                (contextID, taskID, operationIndex),
+            ).fetchone():
+                raise _StateConflict("操作已经存在")
+            if type(keepFromPosition) is not int or keepFromPosition < 1:
+                raise _StateConflict("压缩保留位置必须是正整数")
+            if not conn.execute(
+                "SELECT 1 FROM records WHERE contextID=? AND position<?", (contextID, keepFromPosition),
+            ).fetchone():
+                raise _StateConflict("没有可压缩的前段记录")
+            keptRows = conn.execute(
+                "SELECT position, taskID, operationIndex, kind, status, content, createdAt "
+                "FROM records WHERE contextID=? AND position>=? ORDER BY position",
+                (contextID, keepFromPosition),
+            ).fetchall()
+            if not keptRows:
+                raise _StateConflict("压缩保留位置之后没有记录")
+            if not isinstance(summaryText, str) or not summaryText:
+                raise _StateConflict("压缩摘要正文无效")
+            encodedSummary = self._encode({
+                "name": COMPACT_OPERATION_NAME,
+                "args": {},
+                "result": {"modelText": summaryText, "display": ""},
+            })
+            conn.execute("DELETE FROM records WHERE contextID=?", (contextID,))
+            conn.execute(
+                "INSERT INTO records VALUES (?, ?, ?, ?, 'operation', 'done', ?, ?)",
+                (contextID, 1, taskID, operationIndex, encodedSummary, time.time()),
+            )
+            for position, row in enumerate(keptRows, start=2):
+                conn.execute(
+                    "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (contextID, position, row["taskID"], row["operationIndex"],
+                     row["kind"], row["status"], row["content"], row["createdAt"]),
+                )
+            self._touch(conn, contextID)
+
+        await self._run(lambda: self._db.run(compact), write=True)

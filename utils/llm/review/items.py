@@ -14,8 +14,8 @@ import time
 
 from config import LLM_REVIEW_TTL_SECONDS
 
-from utils.llm.memory.types import MemoryQuery
 from utils.llm.models import DisplayBlocks, TaskRequest
+from utils.llm.operation.types import Operation, TaskInfo
 from utils.llm.state import getReviewQueue
 
 
@@ -68,6 +68,16 @@ def peekReviewHint() -> str | None:
     return _formatReviewHint(getReviewQueue()._queue[0])
 
 
+def makeForkRef(task: TaskInfo, operation: Operation) -> dict:
+    """组装审核项的分叉定位：指向产生这条待审内容的任务与操作。"""
+    return {
+        "taskID": task.taskID,
+        "contextID": task.contextID,
+        "operationIndex": operation.index,
+        "modelCall": operation.modelCall,
+    }
+
+
 def makeReplyReviewItem(
     *,
     chatID: str,
@@ -76,12 +86,11 @@ def makeReplyReviewItem(
     reply: str,
     opsID: str,
     userID: str | int | None = None,
-    includeContext: bool = False,
     displayBlocks: DisplayBlocks | None = None,
-    memoryQuery: MemoryQuery | None = None,
     request: TaskRequest | None = None,
+    forkOf: dict | None = None,
 ) -> dict:
-    """构造回复审核快照；request 是重试时重新运行任务用的原始请求。"""
+    """构造回复审核快照；request 是分叉重试时重跑生成用的原始请求。"""
     return {
         "kind": "reply",
         "chatID": chatID,
@@ -90,10 +99,9 @@ def makeReplyReviewItem(
         "reply": reply,
         "opsID": opsID,
         "userID": str(userID) if userID is not None else None,
-        "includeContext": includeContext,
         "displayBlocks": displayBlocks,
-        "memoryQuery": memoryQuery,
         "request": request,
+        "forkOf": forkOf,
     }
 
 
@@ -104,10 +112,9 @@ def addReviewItem(
     reply: str,
     opsID: str,
     userID: str | int | None = None,
-    includeContext: bool = False,
     displayBlocks: DisplayBlocks | None = None,
-    memoryQuery: MemoryQuery | None = None,
     request: TaskRequest | None = None,
+    forkOf: dict | None = None,
 ):
     """
     将待审核消息加入队列
@@ -127,10 +134,9 @@ def addReviewItem(
         reply=reply,
         opsID=opsID,
         userID=userID,
-        includeContext=includeContext,
         displayBlocks=displayBlocks,
-        memoryQuery=memoryQuery,
         request=request,
+        forkOf=forkOf,
     ))
 
 
@@ -230,8 +236,8 @@ def canEditReviewItem(item: dict) -> bool:
 
 
 def canRetryReviewItem(item: dict) -> bool:
-    """判断审核项是否可重试。"""
-    return item.get("kind", "reply") == "reply"
+    """判断审核项是否可重试：只有带分叉定位（forkOf）的回复项可分叉。"""
+    return item.get("kind", "reply") == "reply" and bool(item.get("forkOf"))
 
 
 
@@ -270,11 +276,9 @@ def putReplyReview(
     opsID,
     triggerMsgID,
     userID,
-    includeContext,
-    autoMode=None,
     displayBlocks: DisplayBlocks | None = None,
-    memoryQuery=None,
     request: TaskRequest | None = None,
+    forkOf: dict | None = None,
 ) -> str:
     """保存 Telegram 回复审核项及 message ID 反向索引。"""
     # key 指向 reply 审核项，审核卡片的 message_id 由 callback 反查
@@ -286,11 +290,9 @@ def putReplyReview(
         "opsID": opsID,
         "triggerMsgID": triggerMsgID,
         "userID": userID,
-        "includeContext": includeContext,
-        "autoMode": autoMode,
         "displayBlocks": displayBlocks,
-        "memoryQuery": memoryQuery,
         "request": request,
+        "forkOf": forkOf,
         "createdAt": time.time(),
     }
     botData[editIndexKey(reviewMsgID)] = key

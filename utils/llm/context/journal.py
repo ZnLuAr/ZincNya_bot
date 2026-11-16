@@ -13,13 +13,25 @@ from utils.core.database import Database
 from utils.core.logger import logSystemEvent, LogLevel
 from utils.core.stateManager import getStateManager
 from utils.llm.config import ContextTier
-from utils.llm.operation.types import Operation, OperationRecord, OperationStatus
+from utils.llm.operation.prompt import renderSummaryBlock
+from utils.llm.operation.types import (
+    COMPACT_OPERATION_NAME,
+    Operation,
+    OperationRecord,
+    OperationStatus,
+)
 from utils.llm.promptSafety import neutralizePromptDelimiters
 
 from .store import ContextStore, ContextStorageError
 
 
 _MEMORY_REFERENCE_FIELDS = ("action", "scope_type", "scope_id", "memory_id")
+
+# 旧版压缩写出的摘要行的操作名（正文存在 args.text，归属专用 taskID
+# "context-summary"，不是真实任务）；新版压缩记录为 name=COMPACT_OPERATION_NAME
+# + result.modelText。这类旧行已不再写入，这里只做读兼容——老库的历史行在
+# 读取渲染时仍要还原成前情摘要
+_LEGACY_SUMMARY_NAME = "summary"
 
 # 持久化记录状态到展示文字（含 executing / expired 两个只在库里出现的中间态）
 _RECORD_STATUS_LABELS = {
@@ -40,7 +52,7 @@ _HISTORY_RESULT_LEN = 400
 
 
 def initContextStore(dbPath: str = LLM_CONTEXT_DB_PATH):
-    """安装本次运行的存储实例；首个任务异步建表并整理上次运行中断的状态。"""
+    """初始化本次运行的存储实例；首个任务异步建表并整理上次运行中断的状态。"""
     store = ContextStore(Database(dbPath, "LLMContext"))
     getStateManager().setLLMContextStore(store)
 
@@ -68,7 +80,7 @@ async def buildHistoryBlock(store: ContextStore, contextID: str) -> tuple[Contex
         )
         return None
 
-    rendered = [_renderHistoryRecord(record) for record in records]
+    rendered = [renderHistoryRecord(record) for record in records]
     omitted = 0
     while rendered and sum(len(text) for text in rendered) > LLM_CONTEXT_HISTORY_MAX_CHARS:
         rendered.pop(0)
@@ -87,9 +99,13 @@ async def buildHistoryBlock(store: ContextStore, contextID: str) -> tuple[Contex
     return (ContextTier.LOW_TRUST, "工作上下文", "\n".join(lines))
 
 
-def _renderHistoryRecord(record: dict) -> str:
-    """渲染一条持久化操作记录，格式与任务内 <OPERATION_LOG> 的记录行一致。"""
+def renderHistoryRecord(record: dict) -> str:
+    """渲染一条持久化操作记录（含压缩记录行），历史块与压缩摘要材料共用。"""
     content = record["content"]
+    if content.get("name") == COMPACT_OPERATION_NAME:
+        return renderSummaryBlock((content.get("result") or {}).get("modelText") or "")
+    if content.get("name") == _LEGACY_SUMMARY_NAME:
+        return renderSummaryBlock(content.get("args", {}).get("text") or "")
     argsText = json.dumps(content.get("args", {}), ensure_ascii=False)
     if len(argsText) > _HISTORY_ARG_LEN:
         argsText = argsText[:_HISTORY_ARG_LEN] + "……（已截断）"

@@ -9,7 +9,7 @@ import asyncio
 import uuid
 from dataclasses import replace
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Update
 from telegram.constants import ChatType
 from telegram.error import NetworkError
 from telegram.ext import (
@@ -24,7 +24,6 @@ from config import Permission, LLM_DEBOUNCE_SECONDS
 from handlers.llmReview import handleEditReply, handleFeedbackRetry
 
 from utils.core.errorDecorators import handleTelegramErrors
-from utils.telegramHelpers import escapeHtml
 from utils.llm.state import (
     addRateLimit,
     appendPendingMessage,
@@ -37,11 +36,7 @@ from utils.llm.state import (
     setPendingTask,
 )
 from utils.llm.context.runtime import stopTask
-from utils.llm.capability import (
-    makeReactionCapability,
-    makeSendingMessageCapability,
-    makeSubmittingMemoryCapability,
-)
+from utils.llm.capability import makeDeliveryCapabilities
 from utils.llm.client import isRetryableError
 from utils.llm.config import getAutoMode, getLLMEnabled
 from utils.llm.models import MessageInput, TaskRequest
@@ -52,6 +47,11 @@ from utils.llm.messagePrep import (
 )
 from utils.llm.operation import TaskOutcome, TaskStatus
 from utils.llm.review.cards import truncateCardText
+from utils.llm.statusCards import (
+    STATUS_PREVIEW_LEN,
+    finalizeTaskStatusCards,
+    sendTaskStatusCards,
+)
 from utils.llm.task import runRequest
 from utils.llm.trigger import shouldTriggerLLM
 from utils.llm.vision import downloadImages, extractImageRefsForPrompt
@@ -65,20 +65,6 @@ _HINT_NO_OPS = "诶——等等……管理员配置貌似有缺位……💦\n�
 
 # 状态卡投递全部失败时发给触发方的说明：ops 配置在，但一位都没联系上，任务不启动
 _HINT_STATUS_FAIL = "……锌酱突然发现背后没人了😰……\n这次就先不说了，抱歉……💦"
-
-# 状态卡预览显示触发消息的长度上限
-_STATUS_PREVIEW_LEN = 80
-
-# 状态卡上 taskID 只显示短码；完整 UUID 在任务日志里，停止按钮的 callback 仍携带完整值
-_STATUS_SHORT_ID_LEN = 8
-
-# 任务终态到状态卡展示（图标, 短语），标题渲染为「{图标} LLM 任务{短语}」
-_TASK_END_LABELS = {
-    TaskStatus.COMPLETED: ("✅", "已完成"),
-    TaskStatus.LIMIT_REACHED: ("⚠️", "达到调用上限"),
-    TaskStatus.STOPPED: ("⏹", "被停止"),
-    TaskStatus.FAILED: ("❌", "失败"),
-}
 
 # 任务没能正常完成时发给触发方的说明，每个任务最多一句
 _HINT_MODEL_RETRYABLE = "……网络好像有些波动，锌酱没能接收到这条消息喵……可以再试一次吗？"
@@ -185,74 +171,6 @@ async def _notifyAbnormalEnd(
         pass
 
 
-async def _sendTaskStatusCards(
-    context: ContextTypes.DEFAULT_TYPE,
-    request: TaskRequest,
-    taskID: str,
-    opsList: list,
-) -> list[tuple[int, int]]:
-    """
-    任务开始前向 ops 投递带停止按钮的状态卡，返回成功投递的 (opsID, messageID)。
-
-    一位投递失败不影响其余；全部失败的门槛语义由调用方处理。
-    """
-    truncated = truncateCardText(request.displayOriginalMsg, _STATUS_PREVIEW_LEN)
-    text = (
-        "🟢 LLM 任务启动\n\n"
-        f"<code>{escapeHtml(taskID[:_STATUS_SHORT_ID_LEN])}</code> · "
-        f"Chat <code>{escapeHtml(str(request.chatID))}</code>\n\n"
-        f"<blockquote>{escapeHtml(truncated)}</blockquote>\n\n"
-        "⏳ 运行中……"
-    )
-    markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton("⏹ 停止任务", callback_data=f"llm:stop:{taskID}"),
-    ]])
-    cards = []
-    for opsID in opsList:
-        try:
-            sent = await context.bot.send_message(
-                chat_id=int(opsID), text=text, reply_markup=markup, parse_mode="HTML",
-            )
-            cards.append((int(opsID), sent.message_id))
-        except Exception as e:
-            await logAction(
-                "System", f"LLM 状态卡投递失败：{request.chatID}",
-                f"opsID={opsID}, taskID={taskID}, {type(e).__name__}",
-                LogLevel.WARNING, LogChildType.WITH_ONE_CHILD,
-            )
-    return cards
-
-
-async def _finalizeTaskStatusCards(
-    context: ContextTypes.DEFAULT_TYPE,
-    cards: list[tuple[int, int]],
-    outcome: TaskOutcome,
-    preview: str = "",
-) -> None:
-    """把状态卡改写为终态并移除停止按钮；卡可能已被删除，失败静默即可。"""
-    if not cards:
-        return
-    icon, label = _TASK_END_LABELS.get(outcome.status, ("❓", outcome.status.value))
-    text = (
-        f"{icon} LLM 任务{label}\n\n"
-        f"<code>{escapeHtml(outcome.taskID[:_STATUS_SHORT_ID_LEN])}</code> · "
-        f"模型调用 {outcome.modelCalls} 次 · 操作 {len(outcome.records)} 个"
-    )
-    if preview:
-        text += f"\n\n<blockquote>{escapeHtml(preview)}</blockquote>"
-    if outcome.detail:
-        text += f"\n{escapeHtml(outcome.detail)}"
-    for opsID, messageID in cards:
-        try:
-            await context.bot.edit_message_text(
-                chat_id=opsID, message_id=messageID, text=text, parse_mode="HTML",
-                reply_markup=None,
-            )
-        except Exception:
-            # 终态汇总在任务日志里也有记录，单张卡改写失败不需要报告
-            pass
-
-
 @handleTelegramErrors(errorReply="……诶、操作好像出了点问题……")
 async def handleStopCallback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """状态卡停止按钮：按完整 taskID 置位停止信号，任务在下一个检查点停下。"""
@@ -327,7 +245,7 @@ async def _runLLMPipeline(
         taskID = str(uuid.uuid4())
         statusCards = []
         if autoMode in ("on", "off"):
-            statusCards = await _sendTaskStatusCards(context, request, taskID, opsList)
+            statusCards = await sendTaskStatusCards(context, request, taskID, opsList)
             if not statusCards:
                 await logAction(
                     "System", f"LLM 状态卡投递全部失败：{origin.chatID}",
@@ -341,25 +259,16 @@ async def _runLLMPipeline(
 
         outcome = await runRequest(
             request,
-            capabilities=[
-                makeSendingMessageCapability(
-                    request,
-                    bot=context.bot, botData=context.bot_data,
-                    autoMode=autoMode, opsList=opsList,
-                ),
-                makeSubmittingMemoryCapability(
-                    request,
-                    bot=context.bot, botData=context.bot_data,
-                    autoMode=autoMode, opsList=opsList,
-                ),
-                # reaction 不经审核，三种 autoMode 下都直接生效
-                makeReactionCapability(request, bot=context.bot),
-            ],
+            capabilities=makeDeliveryCapabilities(
+                request,
+                bot=context.bot, botData=context.bot_data,
+                autoMode=autoMode, opsList=opsList,
+            ),
             taskID=taskID,
         )
-        await _finalizeTaskStatusCards(
+        await finalizeTaskStatusCards(
             context, statusCards, outcome,
-            preview=truncateCardText(request.displayOriginalMsg, _STATUS_PREVIEW_LEN),
+            preview=truncateCardText(request.displayOriginalMsg, STATUS_PREVIEW_LEN),
         )
 
         # 模型至少成功响应过一次才计入速率限制（排队期间被作废的请求连模型都没调用）。

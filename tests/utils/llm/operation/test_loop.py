@@ -20,6 +20,7 @@ from utils.llm.operation.parser import parseBatch
 from utils.llm.operation.prompt import buildOperationInstructions, renderAppendix
 from utils.llm.operation.types import (
     Capability,
+    CompactionResult,
     Operation,
     OperationRecord,
     OperationResult,
@@ -287,6 +288,78 @@ async def test_runTaskRunsRepeatedOperationAgain():
 
     assert capability.handledValues == ["a", "a"]
     assert _indexes(outcome) == [1, 2]
+
+
+# --- 分叉继承的前缀记录 ---
+
+async def test_inheritedRecordsEnterFirstAppendix():
+    """分叉继承的前缀进入首次调用附录：模型一开始就接着既有记录生成"""
+    capability = _FakeCapability()
+    inherited = (
+        _record(1, args={"v": "旧一"}, modelText="旧结果一", modelCall=2),
+        _record(2, args={"v": "旧二"}, modelText="旧结果二", modelCall=3),
+    )
+    model = _FakeModel(_batch(_op(v="a")))
+
+    await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        inheritedRecords=inherited,
+    )
+
+    assert model.appendices[0] == renderAppendix(list(inherited))
+    assert "#1 echo → 已完成" in model.appendices[0]
+    assert "#2 echo → 已完成" in model.appendices[0]
+
+
+async def test_operationIndexContinuesAfterInheritedPrefix():
+    """新操作序号从分叉继承记录的最大序号之后接续，不与父任务的序号重叠"""
+    capability = _FakeCapability()
+    inherited = (_record(1, modelCall=1), _record(2, modelCall=1))
+    model = _FakeModel(_batch(_op(v="a"), end=False), _batch(_op(v="b")))
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        inheritedRecords=inherited,
+    )
+
+    assert _indexes(outcome) == [3, 4]
+
+
+async def test_outcomeRecordsExcludeInheritedPrefix():
+    """outcome.records 只含本任务的新操作；继承的记录不重复计入统计"""
+    capability = _FakeCapability()
+    inherited = (_record(1, args={"v": "旧"}, modelCall=1),)
+    model = _FakeModel(_batch(_op(v="a")))
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        inheritedRecords=inherited,
+    )
+
+    assert outcome.records == (
+        _record(2, args={"v": "a"}, modelText="收到 a", modelCall=1),
+    )
+
+
+async def test_recordsOutTracksInheritedAndGrowsLive():
+    """recordsOut 与调用方共用：开头含分叉继承的记录，任务运行中新记录同步可见"""
+    recordsOut = []
+    snapshots = []
+    capability = _FakeCapability()
+    inherited = (_record(1, modelCall=1),)
+    model = _FakeModel(_batch(_op(v="a"), end=False), _batch(_op(v="b")))
+    model.onCall = lambda count: snapshots.append([record.operation.index for record in recordsOut])
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        inheritedRecords=inherited, recordsOut=recordsOut,
+    )
+
+    # 首次调用时只有分叉继承的记录；第二次调用时第一批的新操作已经在里面
+    assert snapshots[0] == [1]
+    assert snapshots[1] == [1, 2]
+    assert [record.operation.index for record in recordsOut] == [1, 2, 3]
+    assert outcome.records == tuple(recordsOut[1:])
 
 
 
@@ -1089,3 +1162,174 @@ def test_renderAppendixDoesNotTruncateResultText():
     appendix = renderAppendix([_record(1, modelText=modelText)])
 
     assert f"  结果：{modelText}\n" in appendix
+
+
+
+
+# ===========================================================================
+# 工作上下文压缩（compactor 注入）
+# ===========================================================================
+
+class _FakeCompactor:
+    """记录询问与压缩调用的压缩器替身；按预设产出摘要或抛错。"""
+
+    def __init__(self, summaryText=None, kept=(), error=None, should=True):
+        self.summaryText = summaryText
+        self.kept = kept
+        self.error = error
+        self.should = should
+        self.compactCalls = 0
+        self.seenOperations = []
+        self.seenBatches = []
+
+    def shouldCompact(self, instructionsText, appendixText):
+        # 没有记录可压时不该压缩；由 appendix 非空代为判定
+        return self.should and bool(appendixText)
+
+    async def compact(self, operation, records):
+        self.compactCalls += 1
+        self.seenOperations.append(operation)
+        self.seenBatches.append(tuple(records))
+        if self.error is not None:
+            raise self.error
+        if self.summaryText is None:
+            return CompactionResult(summary=None, kept=self.kept)
+        return CompactionResult(
+            summary=OperationRecord(
+                operation=operation,
+                result=OperationResult(status=OperationStatus.DONE, modelText=self.summaryText),
+            ),
+            kept=self.kept,
+        )
+
+
+async def test_compactResetsRenderSourceAndKeepsFullRecords():
+    """压缩后 appendix 只含摘要与保留尾部；压缩计入本任务记录，新操作序号接压缩之后。"""
+    capability = _FakeCapability()
+    first = _batch(_op(v="a"), _op(v="b"), _op(v="c"), end=False)
+    second = _batch(_op(v="d"))
+    model = _FakeModel(first, second)
+    # 首轮三个操作不结束；下一轮压缩：前两条压成摘要，保留最后一条
+    kept = (_record(3, args={"v": "c"}, modelText="收到 c"),)
+    compactor = _FakeCompactor(summaryText="前两条的摘要", kept=kept)
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        compactor=compactor,
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    # 压缩收到的是首轮的三个记录；操作名与序号由循环分配后传入
+    assert [record.operation.index for record in compactor.seenBatches[0]] == [1, 2, 3]
+    assert compactor.seenOperations[0].name == "compact"
+    assert compactor.seenOperations[0].index == 4
+    # 第二次调用的 appendix 只含摘要与尾部，前段记录不再出现
+    appendix = model.appendices[1]
+    assert "前两条的摘要" in appendix
+    assert "收到 c" in appendix
+    assert "收到 a" not in appendix and "收到 b" not in appendix
+    # 本任务记录保持全量，压缩记录占真实序号（4）；新操作接它之后而非保留尾部
+    assert _indexes(outcome) == [1, 2, 3, 4, 5]
+    compactRecord = outcome.records[3]
+    assert compactRecord.operation.name == "compact"
+    assert compactRecord.result.modelText == "前两条的摘要"
+    # 摘要调用计入调用上限：两次生成 + 一次摘要
+    assert outcome.modelCalls == 3
+
+
+async def test_compactRecordFlowsIntoRecordsOut():
+    """压缩记录同步进 recordsOut：任务运行中取用即得任务到那时为止的全部记录。"""
+    capability = _FakeCapability()
+    first = _batch(_op(v="a"), _op(v="b"), _op(v="c"), end=False)
+    second = _batch(_op(v="d"))
+    model = _FakeModel(first, second)
+    kept = (_record(3, args={"v": "c"}, modelText="收到 c"),)
+    compactor = _FakeCompactor(summaryText="前两条的摘要", kept=kept)
+    recordsOut: list[OperationRecord] = []
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        recordsOut=recordsOut, compactor=compactor,
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert _indexes(outcome) == [1, 2, 3, 4, 5]
+    # recordsOut 含压缩记录（#4），供审核分叉继承
+    assert [record.operation.index for record in recordsOut] == [1, 2, 3, 4, 5]
+    assert recordsOut[3].operation.name == "compact"
+
+
+class _AlwaysCompactor(_FakeCompactor):
+    """无视附录内容恒说需要压缩的替身：检验循环自身的空记录保护。"""
+
+    def shouldCompact(self, instructionsText, appendixText):
+        return True
+
+
+async def test_compactSkippedWhenNoRecordsToCompact():
+    """没有记录可压（首轮且无继承记录）时即使阈值告急也不进入压缩：
+    压无可压，进入只会白占一次调用额度并耗尽本任务唯一的压缩机会。"""
+    capability = _FakeCapability()
+    model = _FakeModel(_batch(_op(v="a")))
+    compactor = _AlwaysCompactor()
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        compactor=compactor,
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert compactor.compactCalls == 0
+    # 唯一一次模型调用就是生成本身；没有先烧在注定无产出的摘要上
+    assert outcome.modelCalls == 1
+    assert len(model.appendices) == 1
+
+
+async def test_compactSkippedWhenBudgetTooLow():
+    """剩余额度不够「摘要 + 生成」两次调用时跳过压缩，本次调用照发。"""
+    capability = _FakeCapability()
+    model = _FakeModel(_batch(_op(v="a"), end=False))
+    compactor = _FakeCompactor()
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        maxModelCalls=1, compactor=compactor,
+    )
+
+    assert compactor.compactCalls == 0
+    assert outcome.status == TaskStatus.LIMIT_REACHED
+    assert outcome.modelCalls == 1
+
+
+async def test_compactStorageFailureFailsTask():
+    """压缩的持久化失败按任务失败处理，已发生的实际结果保留在记录里。"""
+    capability = _FakeCapability()
+    model = _FakeModel(_batch(_op(v="a"), end=False), _batch(_op(v="b")))
+    compactor = _FakeCompactor(error=RuntimeError("压缩持久化失败"))
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        compactor=compactor,
+    )
+
+    assert outcome.status == TaskStatus.FAILED
+    assert "压缩" in outcome.detail
+    assert isinstance(outcome.error, RuntimeError)
+    assert _indexes(outcome) == [1]
+
+
+async def test_compactWithoutSummaryContinuesUnchanged():
+    """摘要没产出时操作记录保持原样，照常继续调用（调用上限仍计入这次摘要尝试）。"""
+    capability = _FakeCapability()
+    model = _FakeModel(_batch(_op(v="a"), end=False), _batch(_op(v="b")))
+    compactor = _FakeCompactor(summaryText=None)
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        compactor=compactor,
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    # 第二次调用的 appendix 未被替换：首轮记录仍在
+    assert "收到 a" in model.appendices[1]
+    assert outcome.modelCalls == 3

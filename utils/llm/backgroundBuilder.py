@@ -1,5 +1,5 @@
 """
-utils/llm/contextBuilder.py
+utils/llm/backgroundBuilder.py
 
 统一组装 LLM 对话上下文（由低信任到高信任）：
     - <UNTRUSTED_MEMORY>      结构化长期记忆（受 includeContext 控制）

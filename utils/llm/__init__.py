@@ -7,7 +7,7 @@ LLM 集成模块：
     - client: 多模型 LLM 客户端（按模型前缀路由至各 provider，双调用视觉架构）
     - memory: structured memory 存储、检索与 LLM 自主操作
     - knowledge: 知识库（Markdown 文件管理、BM25 检索、上下文注入）
-    - contextBuilder: 统一上下文组装（背景侧）
+    - backgroundBuilder: 统一上下文组装（背景侧）
     - models: 消息、任务请求、收集结果和审核展示的共享数据对象
     - messagePrep: Telegram 正文、引用与身份提取
     - trigger: 群聊触发判断（私聊 / @entity / 关键词）
@@ -90,7 +90,7 @@ from .memory import (
     buildSemanticQueryPlan,
     retrieveMemoryContext,
 )
-from .contextBuilder import (
+from .backgroundBuilder import (
     buildConversationContext,
     buildStructuredMemoryContext,
     buildHistoryContext,

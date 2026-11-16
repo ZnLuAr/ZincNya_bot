@@ -65,6 +65,7 @@ _DEFAULT_CONFIG = {
     "knowledgeEnabled": True,
     "knowledgeMaxResults": 3,
     "knowledgeMinScore": 0.5,
+    "contextInputCapacityChars": 0,  # 工作上下文压缩的输入容量（字符）；0 = 用 config 默认值
 }
 
 
@@ -310,6 +311,18 @@ def getMemorySelectorSettings(configSnapshot: dict) -> dict:
         raise ValueError("selectorConfig")
     return {"backend": backend, "protocol": protocol, "model": model.strip(),
             "effort": effort, "timeoutSeconds": timeout}
+
+
+
+# ── 工作上下文压缩 ──────────────────────────────────
+
+def getContextInputCapacityChars() -> int:
+    """工作上下文压缩的输入容量（字符）；0 或非法值表示用 config 默认容量。"""
+    try:
+        capacity = int(loadLLMConfig()["contextInputCapacityChars"])
+    except (ValueError, TypeError):
+        return 0
+    return capacity if capacity > 0 else 0
 
 
 

@@ -661,6 +661,8 @@ async def test_submittingMemoryCapabilityHandsRequestToSubmitMemoryAction(monkey
     assert kwargs.pop("respectAutoApprove", True) is True
     # 任务进度行取自执行时的任务与操作，而不是构造时的请求
     assert kwargs.pop("progressLine") == "任务 t1\n模型调用 1/16 次 · 操作 #1"
+    # 非分叉任务的来源行为空；分叉重试构造的能力带上来源任务
+    assert kwargs.pop("sourceLine") == ""
     assert kwargs == {
         "bot": bot,
         "botData": botData,

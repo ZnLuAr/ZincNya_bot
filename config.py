@@ -205,7 +205,7 @@ LLM_REQUEST_RETRY_DELAY = 3                                    # 重试间隔（
 LLM_MAX_TOKENS_HARD_CAP = 32768                                # 截断提额重试时 max_tokens 上限（防冲破中转/模型上限）
 LLM_KNOWLEDGE_DB_PATH = os.path.join(DATA_DIR, "llm", "knowledge.db")  # 知识库数据库
 LLM_KNOWLEDGE_DIR = os.path.join(DATA_DIR, "llm", "knowledge")         # 知识库 Markdown 文件目录
-# LLM 记忆操作约束（原散落于 memory/action.py / contextBuilder.py）
+# LLM 记忆操作约束（原散落于 memory/action.py / backgroundBuilder.py）
 LLM_MEMORY_PRIORITY_CAP = 3                # 单条记忆 priority 上限
 LLM_MEMORY_MAX_CONTENT_LEN = 500           # 单条记忆 content 最大长度（字符）
 LLM_MEMORY_MAX_TAGS = 10                   # 单条记忆最多标签数
@@ -261,6 +261,11 @@ LLM_REPLY_CONTEXT_LIMIT = 300              # reply-to 文本注入 prompt 时的
 # LLM 操作循环相关常量
 LLM_TASK_MAX_MODEL_CALLS = 16              # 单个任务最多调用模型的次数（含首次、格式纠正与续跑）
 LLM_BATCH_MAX_OPERATIONS = 6               # 模型一次输出最多包含的操作数（各类合计，结束信号不占数）
+
+# LLM 工作上下文压缩（compact）相关常量
+LLM_COMPACT_TRIGGER_RATIO = 0.8            # 输入占用达到可用容量的比例即触发压缩
+LLM_COMPACT_DEFAULT_CAPACITY_CHARS = 60000 # 未配置容量时的保守默认容量（字符）
+LLM_COMPACT_KEEP_TAIL_RATIO = 0.25         # 压缩后保留尾部原文记录的体量比例
 
 # AFC（工具箱）相关常量
 AFC_TOOL_TIMEOUT_SECONDS = 15              # 单次工具执行超时（秒），防工具卡死任务

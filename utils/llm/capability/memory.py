@@ -31,7 +31,7 @@ from utils.llm.models import DisplayBlocks, TaskRequest
 from utils.llm.operation.types import (
     Capability, Operation, OperationResult, OperationStatus, TaskInfo,
 )
-from utils.llm.review.cards import buildProgressLine, renderMemoryReviewCard
+from utils.llm.review.cards import buildForkSourceLine, buildProgressLine, renderMemoryReviewCard
 from utils.llm.review.items import addMemoryReviewItem, putMemoryReview
 
 
@@ -116,8 +116,14 @@ def makeSubmittingMemoryCapability(
     botData: dict,
     autoMode: str,
     opsList: list,
+    respectAutoApprove: bool = True,
 ) -> Capability:
-    """记忆操作自动执行或送审的能力；参数含义见 submitMemoryAction。"""
+    """
+    记忆操作自动执行或送审的能力；参数含义见 submitMemoryAction。
+
+    审核分叉重试传 respectAutoApprove=False：重试产生的记忆操作要 ops 看过
+    新回复才能定夺，不读 memoryAutoApprove 自动执行。
+    """
 
     async def _submit(action, operation, task) -> OperationResult:
         origin = request.origin
@@ -132,7 +138,9 @@ def makeSubmittingMemoryCapability(
             userID=origin.userID,
             originalMsg=request.displayOriginalMsg,
             displayBlocks=request.displayBlocks,
+            respectAutoApprove=respectAutoApprove,
             progressLine=progressLine,
+            sourceLine=buildForkSourceLine(task.sourceTaskID, task.sourceOperationIndex),
         )
 
     return makeMemoryCapability(_submit)
@@ -167,6 +175,7 @@ async def submitMemoryAction(
     displayBlocks: DisplayBlocks | None = None,
     respectAutoApprove: bool = True,
     progressLine: str = "",
+    sourceLine: str = "",
 ) -> OperationResult:
     """
     处理一个校验通过的记忆操作：自动批准并执行，或交给第一位 ops 审核。
@@ -181,6 +190,8 @@ async def submitMemoryAction(
             - True（首次生成）：读 memoryAutoApprove；开启时仅直接执行普通 global
               contextual action，其余 action 进入审核
             - False（审核重试）：不读——重试产生的操作要 ops 看过新回复才能定夺
+        progressLine: 审核卡的任务进度行（buildProgressLine 的产出）
+        sourceLine: 审核卡的分叉来源行（buildForkSourceLine 的产出；非分叉任务为空串）
     """
     if respectAutoApprove and getMemoryAutoApprove() and not await requiresHumanReview(action):
         # 自动批准是有意收窄的生产策略：模型目前几乎总把记忆写入 global，
@@ -236,6 +247,7 @@ async def submitMemoryAction(
             originalMsg=originalMsg,
             displayBlocks=displayBlocks,
             progressLine=progressLine,
+            sourceLine=sourceLine,
         )
     return OperationResult(
         status=OperationStatus.SUBMITTED,
@@ -254,10 +266,12 @@ async def _sendMemoryReviewCard(
     originalMsg: str,
     displayBlocks: DisplayBlocks | None,
     progressLine: str = "",
+    sourceLine: str = "",
 ) -> None:
     """给一位 ops 发记忆操作审核卡（带 inline keyboard），并把审核项存进 bot_data。"""
     text, markup = renderMemoryReviewCard(
-        action, originalMsg, chatID, displayBlocks=displayBlocks, progressLine=progressLine,
+        action, originalMsg, chatID, displayBlocks=displayBlocks,
+        progressLine=progressLine, forkSourceLine=sourceLine,
     )
     sent = await bot.send_message(chat_id=opsID, text=text, reply_markup=markup, parse_mode="HTML")
 

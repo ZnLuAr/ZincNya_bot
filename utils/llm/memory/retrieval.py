@@ -947,7 +947,7 @@ async def _selectWithLLM(
     *, now: datetime, settings: dict, diagnostics: dict, lease: _RetrievalLease, owner,
 ) -> list[dict]:
     """只消费经过协议校验的 primary ID；错误交给编排层保留可复核 pinned。"""
-    # 延迟导入避免 client 包的主生成入口与 contextBuilder/retrieval 构成循环。
+    # 延迟导入避免 client 包的主生成入口与 backgroundBuilder/retrieval 构成循环。
     from utils.llm.client.memorySelection import requestMemorySelection, MemorySelectionError
     from .selector import SelectorProtocolError
 
@@ -1010,7 +1010,7 @@ async def retrieveMemoryContext(
     llmConfig: dict | None = None,
     legacyLimits: tuple[int, int] | None = None,
 ) -> MemoryRetrievalResult:
-    """检索入口：contextBuilder 每次组装上下文时调用，返回成品记忆块。
+    """检索入口：backgroundBuilder 每次组装上下文时调用，返回成品记忆块。
 
     按配置走两条路径：legacy（重构前的原行为——每 scope 限量取池、
     按 priority 排序截前 10 条）或 hybrid（local 阈值选择 / llm 远程选 ID）。

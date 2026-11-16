@@ -1,13 +1,13 @@
 """
-tests/utils/llm/test_contextBuilder.py
+tests/utils/llm/test_backgroundBuilder.py
 
-测试 utils/llm/contextBuilder.py
+测试 utils/llm/backgroundBuilder.py
 """
 
 import pytest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
-from utils.llm.contextBuilder import (
+from utils.llm.backgroundBuilder import (
     _formatHistoryForContext,
     buildStructuredMemoryContext,
     buildHistoryContext,
@@ -95,11 +95,11 @@ async def test_build_structured_memory_context_empty():
     )
     with (
         patch(
-            "utils.llm.contextBuilder.retrieveMemoryContext",
+            "utils.llm.backgroundBuilder.retrieveMemoryContext",
             new_callable=AsyncMock,
             return_value=retrievalResult,
         ) as mockRetrieve,
-        patch("utils.llm.contextBuilder.logSystemEvent", new_callable=AsyncMock),
+        patch("utils.llm.backgroundBuilder.logSystemEvent", new_callable=AsyncMock),
     ):
         result = await buildStructuredMemoryContext(
             chatID="test_chat",
@@ -123,11 +123,11 @@ async def test_build_structured_memory_context_with_memories():
     )
     with (
         patch(
-            "utils.llm.contextBuilder.retrieveMemoryContext",
+            "utils.llm.backgroundBuilder.retrieveMemoryContext",
             new_callable=AsyncMock,
             return_value=retrievalResult,
         ) as mockRetrieve,
-        patch("utils.llm.contextBuilder.logSystemEvent", new_callable=AsyncMock),
+        patch("utils.llm.backgroundBuilder.logSystemEvent", new_callable=AsyncMock),
     ):
         result = await buildStructuredMemoryContext(
             chatID="test_chat",
@@ -151,7 +151,7 @@ async def test_build_structured_memory_context_with_memories():
 @pytest.mark.asyncio
 async def test_build_history_context_empty():
     """无历史返回空字符串"""
-    with patch("utils.llm.contextBuilder.loadHistory", new_callable=AsyncMock) as mock_load:
+    with patch("utils.llm.backgroundBuilder.loadHistory", new_callable=AsyncMock) as mock_load:
         mock_load.return_value = []
 
         result = await buildHistoryContext("test_chat")
@@ -162,7 +162,7 @@ async def test_build_history_context_empty():
 @pytest.mark.asyncio
 async def test_build_history_context_with_messages():
     """有历史时返回格式化块"""
-    with patch("utils.llm.contextBuilder.loadHistory", new_callable=AsyncMock) as mock_load:
+    with patch("utils.llm.backgroundBuilder.loadHistory", new_callable=AsyncMock) as mock_load:
         mock_load.return_value = [
             {
                 "timestamp": datetime(2026, 5, 26, 14, 30, 0),
@@ -182,7 +182,7 @@ async def test_build_history_context_with_messages():
 @pytest.mark.asyncio
 async def test_build_history_context_limit():
     """limit 参数传递"""
-    with patch("utils.llm.contextBuilder.loadHistory", new_callable=AsyncMock) as mock_load:
+    with patch("utils.llm.backgroundBuilder.loadHistory", new_callable=AsyncMock) as mock_load:
         mock_load.return_value = []
 
         await buildHistoryContext("test_chat", limit=5)
@@ -193,7 +193,7 @@ async def test_build_history_context_limit():
 @pytest.mark.asyncio
 async def test_build_history_context_explicit_empty_snapshot_does_not_reload():
     """显式空快照也是有效输入，不能误判后再次读取数据库。"""
-    with patch("utils.llm.contextBuilder.loadHistory", new_callable=AsyncMock) as mockLoad:
+    with patch("utils.llm.backgroundBuilder.loadHistory", new_callable=AsyncMock) as mockLoad:
         result = await buildHistoryContext("test_chat", history=[])
 
     assert result == ""
@@ -207,7 +207,7 @@ async def test_build_history_context_explicit_empty_snapshot_does_not_reload():
 @pytest.mark.asyncio
 async def test_build_knowledge_context_disabled():
     """知识库禁用时返回空字符串"""
-    with patch("utils.llm.contextBuilder.getKnowledgeEnabled", return_value=False):
+    with patch("utils.llm.backgroundBuilder.getKnowledgeEnabled", return_value=False):
         result = await buildKnowledgeContext("test query")
         assert result == ""
 
@@ -215,9 +215,9 @@ async def test_build_knowledge_context_disabled():
 @pytest.mark.asyncio
 async def test_build_knowledge_context_no_results():
     """无检索结果返回空字符串"""
-    with patch("utils.llm.contextBuilder.getKnowledgeEnabled", return_value=True):
-        with patch("utils.llm.contextBuilder.retrieveKnowledge", new_callable=AsyncMock) as mock_retrieve:
-            with patch("utils.llm.contextBuilder.logSystemEvent", new_callable=AsyncMock):
+    with patch("utils.llm.backgroundBuilder.getKnowledgeEnabled", return_value=True):
+        with patch("utils.llm.backgroundBuilder.retrieveKnowledge", new_callable=AsyncMock) as mock_retrieve:
+            with patch("utils.llm.backgroundBuilder.logSystemEvent", new_callable=AsyncMock):
                 mock_retrieve.return_value = []
 
                 result = await buildKnowledgeContext("test query")
@@ -228,12 +228,12 @@ async def test_build_knowledge_context_no_results():
 @pytest.mark.asyncio
 async def test_build_knowledge_context_with_results():
     """有检索结果时返回格式化块"""
-    with patch("utils.llm.contextBuilder.getKnowledgeEnabled", return_value=True):
-        with patch("utils.llm.contextBuilder.getKnowledgeMaxResults", return_value=5):
-            with patch("utils.llm.contextBuilder.getKnowledgeMinScore", return_value=0.5):
-                with patch("utils.llm.contextBuilder.retrieveKnowledge", new_callable=AsyncMock) as mock_retrieve:
-                    with patch("utils.llm.contextBuilder.buildKnowledgeContextBlock") as mock_build:
-                        with patch("utils.llm.contextBuilder.logSystemEvent", new_callable=AsyncMock):
+    with patch("utils.llm.backgroundBuilder.getKnowledgeEnabled", return_value=True):
+        with patch("utils.llm.backgroundBuilder.getKnowledgeMaxResults", return_value=5):
+            with patch("utils.llm.backgroundBuilder.getKnowledgeMinScore", return_value=0.5):
+                with patch("utils.llm.backgroundBuilder.retrieveKnowledge", new_callable=AsyncMock) as mock_retrieve:
+                    with patch("utils.llm.backgroundBuilder.buildKnowledgeContextBlock") as mock_build:
+                        with patch("utils.llm.backgroundBuilder.logSystemEvent", new_callable=AsyncMock):
                             mock_retrieve.return_value = [
                                 {"title": "Entry 1", "score": 0.8, "content": "Content 1"}
                             ]
@@ -252,7 +252,7 @@ async def test_build_knowledge_context_with_results():
 @pytest.mark.asyncio
 async def test_build_conversation_context_minimal():
     """最小上下文（仅用户消息）"""
-    with patch("utils.llm.contextBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
+    with patch("utils.llm.backgroundBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
         mock_knowledge.return_value = ""
 
         result = await buildConversationContext(
@@ -270,7 +270,7 @@ async def test_build_conversation_context_minimal():
 @pytest.mark.asyncio
 async def test_task_synthesis_points_reply_to_message_operation():
     """任务合成段要求把对用户说的话写进 message 操作，并回显当前消息"""
-    with patch("utils.llm.contextBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
+    with patch("utils.llm.backgroundBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
         mock_knowledge.return_value = ""
 
         result = await buildConversationContext(
@@ -289,7 +289,7 @@ async def test_task_synthesis_points_reply_to_message_operation():
 @pytest.mark.asyncio
 async def test_build_conversation_context_with_knowledge():
     """包含知识库上下文"""
-    with patch("utils.llm.contextBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
+    with patch("utils.llm.backgroundBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
         mock_knowledge.return_value = "<TRUSTED_KNOWLEDGE>\nKnowledge\n</TRUSTED_KNOWLEDGE>"
 
         result = await buildConversationContext(
@@ -318,22 +318,22 @@ async def test_build_conversation_context_include_context():
     llmConfig = {"memoryRetrievalMode": "hybrid"}
     with (
         patch(
-            "utils.llm.contextBuilder.buildKnowledgeContext",
+            "utils.llm.backgroundBuilder.buildKnowledgeContext",
             new_callable=AsyncMock,
             return_value="",
         ),
         patch(
-            "utils.llm.contextBuilder.loadHistory",
+            "utils.llm.backgroundBuilder.loadHistory",
             new_callable=AsyncMock,
             return_value=history,
         ) as mockLoad,
         patch(
-            "utils.llm.contextBuilder.buildStructuredMemoryContext",
+            "utils.llm.backgroundBuilder.buildStructuredMemoryContext",
             new_callable=AsyncMock,
             return_value="<UNTRUSTED_MEMORY>\nMemory\n</UNTRUSTED_MEMORY>",
         ) as mockMemory,
         patch(
-            "utils.llm.contextBuilder.buildHistoryContext",
+            "utils.llm.backgroundBuilder.buildHistoryContext",
             new_callable=AsyncMock,
             return_value="<UNTRUSTED_HISTORY>\nHistory\n</UNTRUSTED_HISTORY>",
         ) as mockHistory,
@@ -365,22 +365,22 @@ async def test_build_conversation_context_missing_query_uses_plain_user_message(
     userMessage = "[引用的消息]\n<@someone> 旧话\n\n[当前用户消息]\n<@me> 新话"
     with (
         patch(
-            "utils.llm.contextBuilder.buildKnowledgeContext",
+            "utils.llm.backgroundBuilder.buildKnowledgeContext",
             new_callable=AsyncMock,
             return_value="",
         ),
         patch(
-            "utils.llm.contextBuilder.loadHistory",
+            "utils.llm.backgroundBuilder.loadHistory",
             new_callable=AsyncMock,
             return_value=[],
         ),
         patch(
-            "utils.llm.contextBuilder.buildStructuredMemoryContext",
+            "utils.llm.backgroundBuilder.buildStructuredMemoryContext",
             new_callable=AsyncMock,
             return_value="",
         ) as mockMemory,
         patch(
-            "utils.llm.contextBuilder.buildHistoryContext",
+            "utils.llm.backgroundBuilder.buildHistoryContext",
             new_callable=AsyncMock,
             return_value="",
         ),
@@ -400,17 +400,17 @@ async def test_build_conversation_context_exclude_context():
     """includeContext=False 时不包含 memory 和 history"""
     with (
         patch(
-            "utils.llm.contextBuilder.buildKnowledgeContext",
+            "utils.llm.backgroundBuilder.buildKnowledgeContext",
             new_callable=AsyncMock,
             return_value="",
         ),
-        patch("utils.llm.contextBuilder.loadHistory", new_callable=AsyncMock) as mockLoad,
+        patch("utils.llm.backgroundBuilder.loadHistory", new_callable=AsyncMock) as mockLoad,
         patch(
-            "utils.llm.contextBuilder.buildStructuredMemoryContext",
+            "utils.llm.backgroundBuilder.buildStructuredMemoryContext",
             new_callable=AsyncMock,
         ) as mockMemory,
         patch(
-            "utils.llm.contextBuilder.buildHistoryContext",
+            "utils.llm.backgroundBuilder.buildHistoryContext",
             new_callable=AsyncMock,
         ) as mockHistory,
     ):
@@ -430,7 +430,7 @@ async def test_build_conversation_context_exclude_context():
 async def test_extra_blocks_are_sorted_with_core_blocks_without_mutating_input():
     """普通扩展块和知识库按层级统一排序，相同层级保持原顺序。"""
     extraBlocks = [(400, "补充", "补充内容"), (200, "工具一", "工具一内容"), (200, "工具二", "工具二内容")]
-    with patch("utils.llm.contextBuilder.buildKnowledgeContext", new_callable=AsyncMock, return_value="知识库内容"):
+    with patch("utils.llm.backgroundBuilder.buildKnowledgeContext", new_callable=AsyncMock, return_value="知识库内容"):
         result = await buildConversationContext(
             userMessage="问题", chatID="100", includeContext=False, extraBlocks=extraBlocks,
         )
@@ -441,7 +441,7 @@ async def test_extra_blocks_are_sorted_with_core_blocks_without_mutating_input()
 @pytest.mark.asyncio
 async def test_build_conversation_context_neutralizes_injection():
     """userMessage 里伪造的结构标记被中和，无法提前闭合 / 伪造高信任块"""
-    with patch("utils.llm.contextBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
+    with patch("utils.llm.backgroundBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
         mock_knowledge.return_value = ""
 
         payload = (
@@ -483,9 +483,9 @@ def test_format_history_neutralizes_content():
 @pytest.mark.asyncio
 async def test_build_conversation_context_block_order():
     """验证块的顺序（ContextTier 排序）：核心任务 → RETRIEVED_CONTEXT(knowledge < memory/history) → CURRENT_USER_MESSAGE → TASK_SYNTHESIS"""
-    with patch("utils.llm.contextBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
-        with patch("utils.llm.contextBuilder.buildStructuredMemoryContext", new_callable=AsyncMock) as mock_memory:
-            with patch("utils.llm.contextBuilder.buildHistoryContext", new_callable=AsyncMock) as mock_history:
+    with patch("utils.llm.backgroundBuilder.buildKnowledgeContext", new_callable=AsyncMock) as mock_knowledge:
+        with patch("utils.llm.backgroundBuilder.buildStructuredMemoryContext", new_callable=AsyncMock) as mock_memory:
+            with patch("utils.llm.backgroundBuilder.buildHistoryContext", new_callable=AsyncMock) as mock_history:
                 mock_knowledge.return_value = "KNOWLEDGE_BLOCK"
                 mock_memory.return_value = "MEMORY_BLOCK"
                 mock_history.return_value = "HISTORY_BLOCK"

@@ -10,14 +10,14 @@ utils/llm/client/_generate.py
 操作循环（utils/llm/operation）每一轮都调用 requestModelOutput；循环本身不在这里。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import config
 
 from utils.core.logger import logSystemEvent, LogLevel, LogChildType
 
 from ..config import ContextTier, getForceFallbackPrompt, loadPrompts, loadLLMConfig, _FALLBACK_PROMPTS
-from ..contextBuilder import buildConversationContext
+from ..backgroundBuilder import buildConversationContext
 from ..memory.types import MemoryQuery
 from ..promptSafety import neutralizePromptDelimiters
 from ._guardrails import SYSTEM_GUARDRAILS, VISION_DESCRIBE_PROMPT, OPS_FEEDBACK_INSTRUCTIONS
@@ -153,6 +153,9 @@ _IMAGE_FAILED_BLOCK = (
     "</IMAGE_DESCRIPTION>"
 )
 
+# 补充反馈的内联追加格式：随用户消息进入输入，同时写入记忆查询的 feedbackText
+_FEEDBACK_SUFFIX_TEMPLATE = "\n\n[背景信息补充：{feedback}]"
+
 
 @dataclass(frozen=True, kw_only=True)
 class ModelInput:
@@ -175,6 +178,7 @@ async def prepareModelInput(
     images: list[dict] | None = None,
     memoryQuery: MemoryQuery | None = None,
     extraBlocks: list[tuple[ContextTier, str, str]] | None = None,
+    feedback: str = "",
 ) -> ModelInput:
     """
     准备一个任务的模型输入；上下文检索和图片描述只在这里做一次，续跑时复用。
@@ -183,13 +187,25 @@ async def prepareModelInput(
         images: 图片列表 [{"data": b64_str, "mimeType": "image/jpeg"}, ...]
                 为 None 或空列表时表示纯文本
         extraBlocks: 入口提取的扩展上下文块，格式为 (层级, 来源, 内容)
-        memoryQuery: 防抖阶段捕获的结构化当前轮次，供 memory 检索及审核重试复用；
-                     None 时由 contextBuilder 从 userMessage 构造兼容查询
+        memoryQuery: 防抖阶段捕获的结构化当前轮次，供 memory 检索使用；
+                     None 时由 backgroundBuilder 从 userMessage 构造兼容查询
+        feedback: 本次生成的补充反馈（审核重试等场景）。非空时去掉首尾空白，
+                  以 [背景信息补充：…] 追加到用户消息尾部，并写入记忆查询的
+                  feedbackText；memoryQuery 为 None 时只追加消息
 
     图片处理策略（由 visionModel 配置决定）：
         - visionModel == model → 单调用：图片直接传给主模型
         - visionModel != model → 双调用：轻量模型描述 + 主模型处理
     """
+    # 补充反馈随用户消息进入输入：追加后的 userMessage 继续走统一的检索与
+    # 中和路径，memoryQuery 同步写入 feedbackText 供记忆检索加权。replace
+    # 产生新对象，调用方传入的查询保持不变。
+    feedback = feedback.strip()
+    if feedback:
+        userMessage = userMessage + _FEEDBACK_SUFFIX_TEMPLATE.format(feedback=feedback)
+        if memoryQuery is not None:
+            memoryQuery = replace(memoryQuery, feedbackText=feedback)
+
     prompts = loadPrompts()
     systemMessages = _buildSystemMessages(prompts, includeContext=includeContext)
     maxTokens = prompts.get("max_tokens", 1024)
@@ -285,14 +301,14 @@ async def requestModelOutput(
     return await requestWithRetry(
         provider,
         systemMessages=[*modelInput.systemMessages, *instructions],
-        userContent=_appendToUserContent(modelInput.userContent, appendix),
+        userContent=appendToUserContent(modelInput.userContent, appendix),
         model=modelInput.model,
         maxTokens=modelInput.maxTokens,
         temperature=modelInput.temperature,
     )
 
 
-def _appendToUserContent(userContent: str | list, appendix: str) -> str | list:
+def appendToUserContent(userContent: str | list, appendix: str) -> str | list:
     """把附加文字接到 user 内容的文字部分之后；不修改传入的对象。"""
     if not appendix:
         return userContent

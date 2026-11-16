@@ -6,82 +6,166 @@ utils/llm/review/actions.py
 console 与 chatScreen 两端直接使用；Telegram 按钮的重试也走这里，批准 / 取消
 在 handlers/llmReview.py 里连同卡片回显一起处理。
 
-重试会重新运行一遍任务（task.collectOutput），所以本文件依赖任务入口；items / cards /
-console 不依赖它，发言、记忆能力送审时用的是这三个文件。
+重试是分叉：以被点击的待审操作为分叉点创建新任务（runRequest 的 fork 模式），
+新任务的发言与记忆操作走真实能力再次送审，原审核项保持可批准 / 取消。因此
+本文件依赖任务入口；items / cards / console 不依赖它，发言、记忆能力送审时
+用的是这三个文件。
 """
+
+import json
+import uuid
+from typing import Awaitable, Callable
 
 from config import LLM_REVIEW_FEEDBACK_MAX_LENGTH
 
 from utils.core.logger import logAction, LogLevel, LogChildType
+from utils.llm.capability import makeDeliveryCapabilities
+from utils.llm.context.basis import takeTaskBasis
+from utils.llm.context.journal import getContextStore
 from utils.llm.memory.action import (
     MemoryAction,
     MemoryActionContext,
     buildMemoryActionReviewPayload,
     executeAction,
 )
-from utils.llm.task import collectOutput
+from utils.llm.operation import TaskOutcome
+from utils.llm.promptSafety import neutralizePromptDelimiters
+from utils.llm.task import ForkStart, runRequest
 from utils.telegramHelpers import sendLLMReply
-
-from .console import dispatchMemoryActionsToConsole
 
 
 _LOG_FEEDBACK_LEN = 100  # 日志中反馈补充文本的预览长度
 _LOG_EDIT_LEN = 200  # 日志中编辑后文本的预览长度
+_RETRY_NOTE_ARGS_LEN = 300  # 重试说明中原操作参数的截断长度
+
+# 分叉任务模型输入尾部的重试意图块：告知分叉来源、被重做的操作与 ops 反馈
+_RETRY_NOTE_TEMPLATE = (
+    "[管理员重试指示]\n"
+    "上一个任务的操作 #{index} 需要重做，本次任务在该操作处分叉重新生成。\n"
+    "原操作参数：{args}\n"
+    "{feedback}"
+)
 
 
 
 
-async def _retryReplyReview(
+async def reviewRetry(
     item: dict,
     *,
+    bot,
+    botData: dict,
+    autoMode: str,
+    opsList: list,
     feedback: str = "",
-    memoryDispatcher=dispatchMemoryActionsToConsole,
-    logLabel: str = "console retry",
-) -> dict:
-    """用原始请求重新运行任务，只收集结果；反馈只用于本次任务，不写回请求。"""
-    request = item.get("request")
-    if request is None:
-        raise ValueError("审核项缺少原始生成请求，无法重试")
-    collected = await collectOutput(request, feedback=feedback, logLabel=logLabel)
-    if request.includeContext:
-        await memoryDispatcher(
-            collected.memoryActions,
-            chatID=request.chatID, originalMsg=item["originalMsg"],
-            opsID=item["opsID"], userID=request.userID, logLabel=logLabel,
-        )
+    startCards: Callable[[str], Awaitable[list]] | None = None,
+    finishCards: Callable[[list, TaskOutcome], Awaitable[None]] | None = None,
+    logLabel: str = "retry",
+) -> TaskOutcome:
+    """
+    分叉重试一个回复审核项：以目标操作为分叉点创建新任务并同步运行到底。
 
-    title = "LLM 审核：补充反馈重试" if feedback else "LLM 审核：重新生成"
-    detail = f"补充：{feedback[:_LOG_FEEDBACK_LEN]}" if feedback else f"原文：{item['originalMsg']}"
-    await logAction("System", title, detail, LogLevel.INFO, LogChildType.WITH_CHILD)
-    await logAction(
-        "System", "", f"生成的消息：{collected.reply}",
-        LogLevel.INFO, LogChildType.LAST_CHILD,
-    )
-    return {
-        **item,
-        "reply": collected.reply,
-        "memoryQuery": request.memoryQuery,
-    }
+    参数:
+        item: 审核项（须含 forkOf 定位与 request 原始请求）
+        bot / botData: Telegram Bot 与存放 Telegram 审核项的 bot_data
+        autoMode: 新任务的送出模式，调用方读当前配置传入
+        opsList: 新任务送审的对象（通常为发起重试的审核人）
+        feedback: ops 的补充反馈，拼入重试意图块；沿用长度上限校验
+        startCards: 任务开始前投递状态卡的回调（参数 taskID，返回投递结果列表）；
+                    传入但全部投递失败时中止重试
+        finishCards: 任务结束后收尾状态卡的回调（参数为投递结果与 outcome）
+        logLabel: 重试日志的标签
 
-
-async def reviewRetryWithFeedback(
-    item: dict,
-    feedback: str,
-    *,
-    memoryDispatcher=dispatchMemoryActionsToConsole,
-    logLabel: str = "feedback retry",
-) -> dict:
-    """校验去除首尾空白后的反馈长度，再用一次性补充信息重试，保留原始请求。"""
+    返回新任务的 TaskOutcome。forkOf 缺失、任务登记不可用（过期 / 淘汰）或
+    目标记录已被压缩清理时抛 ValueError，由调用方按用户可纠正错误回执。
+    """
     if item.get("kind", "reply") == "memory":
         raise ValueError("记忆审核项暂不支持重试")
+
     feedback = feedback.strip()
     if len(feedback) > LLM_REVIEW_FEEDBACK_MAX_LENGTH:
         raise ValueError(
             f"反馈过长喵（{len(feedback)}/{LLM_REVIEW_FEEDBACK_MAX_LENGTH} 字），请精简后重试"
         )
-    return await _retryReplyReview(
-        item, feedback=feedback, memoryDispatcher=memoryDispatcher, logLabel=logLabel,
+
+    forkOf = item.get("forkOf")
+    if not forkOf:
+        raise ValueError("审核项缺少生成任务定位，无法分叉重试")
+
+    basis = takeTaskBasis(forkOf["taskID"])
+    if basis is None:
+        raise ValueError("重试依据已失效（可能已过期或重启过），无法分叉")
+
+    store = getContextStore()
+    await store.initialize()
+    # 预检只为在投递状态卡前给出明确回执；正确性由 forkContext 在复制事务内
+    # 按同一身份解析保证，预检与复制之间被压缩清理的极小窗口以任务失败收场
+    if not await store.hasOperation(
+        forkOf["contextID"], forkOf["taskID"], forkOf["operationIndex"],
+    ):
+        raise ValueError("目标操作记录已不存在（可能已被压缩清理），无法分叉")
+
+    # 登记的记录按执行顺序排列：目标操作之前的记录（含同批前序操作）就是
+    # 重试任务要当作已有进度继承的范围
+    targetKey = (forkOf["modelCall"], forkOf["operationIndex"])
+    targetPos = next(
+        (i for i, record in enumerate(basis.records)
+         if (record.operation.modelCall, record.operation.index) == targetKey),
+        None,
     )
+    if targetPos is None:
+        raise ValueError("重试依据已失效（可能已过期或重启过），无法分叉")
+    target = basis.records[targetPos]
+    inheritedRecords = tuple(basis.records[:targetPos])
+
+    argsPreview = json.dumps(target.operation.args, ensure_ascii=False)
+    if len(argsPreview) > _RETRY_NOTE_ARGS_LEN:
+        argsPreview = argsPreview[:_RETRY_NOTE_ARGS_LEN] + "……（已截断）"
+    # 参数与反馈出自不可信文本（模型输出 / 用户输入），截断后中和，防止伪
+    # 造分隔标签破坏输入结构；模板自身的结构标记不参与中和
+    argsPreview = neutralizePromptDelimiters(argsPreview)
+    feedbackPart = (
+        f"管理员补充反馈：{neutralizePromptDelimiters(feedback)}\n" if feedback else ""
+    )
+    retryNote = _RETRY_NOTE_TEMPLATE.format(
+        index=forkOf["operationIndex"], args=argsPreview, feedback=feedbackPart,
+    )
+
+    taskID = str(uuid.uuid4())
+    statusCards = []
+    if startCards is not None:
+        statusCards = await startCards(taskID)
+        if not statusCards:
+            raise ValueError("状态卡投递失败，重试未开始")
+
+    request = item["request"]
+    outcome = await runRequest(
+        request,
+        # 重试产生的记忆操作始终送审（respectAutoApprove=False）：ops 要看
+        # 过新回复才能定夺
+        capabilities=makeDeliveryCapabilities(
+            request, bot=bot, botData=botData, autoMode=autoMode, opsList=opsList,
+            respectAutoApprove=False,
+        ),
+        taskID=taskID,
+        fork=ForkStart(
+            parentContextID=forkOf["contextID"],
+            modelInput=basis.modelInput,
+            inheritedRecords=inheritedRecords,
+            retryNote=retryNote,
+            sourceTaskID=forkOf["taskID"],
+            sourceOperationIndex=forkOf["operationIndex"],
+        ),
+    )
+
+    if finishCards is not None:
+        await finishCards(statusCards, outcome)
+
+    title = "LLM 审核：补充反馈重试" if feedback else "LLM 审核：重新生成"
+    detail = f"[{logLabel}] 分叉自 任务 {forkOf['taskID']} #{forkOf['operationIndex']} → {outcome.taskID}"
+    if feedback:
+        detail += f"，补充：{feedback[:_LOG_FEEDBACK_LEN]}"
+    await logAction("System", title, detail, LogLevel.INFO, LogChildType.WITH_ONE_CHILD)
+    return outcome
 
 
 async def _approveMemoryReview(item: dict) -> bool:
@@ -181,30 +265,6 @@ async def reviewSend(bot, item: dict) -> bool:
         f"原文：{item['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
     return True
-
-
-async def reviewRetry(
-    item: dict,
-    *,
-    memoryDispatcher=dispatchMemoryActionsToConsole,
-    logLabel: str = "console retry",
-) -> dict:
-    """
-    重新生成审核项的 reply，返回更新后的审核项。
-    仅支持 kind == "reply"。
-
-    参数:
-        item: 审核项
-        memoryDispatcher: 记忆操作分发回调（默认入 console 队列；TG 端注入 autoMode 分流闭包）
-        logLabel: collectOutput 与 dispatcher 共用的日志标签
-
-    返回:
-        更新后的审核项（reply 已替换）
-    """
-    if item.get("kind", "reply") == "memory":
-        raise ValueError("记忆审核项暂不支持重试")
-
-    return await _retryReplyReview(item, memoryDispatcher=memoryDispatcher, logLabel=logLabel)
 
 
 async def reviewCancel(item: dict) -> None:

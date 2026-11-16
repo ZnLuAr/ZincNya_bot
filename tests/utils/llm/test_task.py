@@ -22,16 +22,19 @@ from config import LLM_TASK_MAX_MODEL_CALLS
 
 from utils.core.logger import LogLevel
 from utils.llm import task as taskModule
+from utils.llm.client import ModelInput
 from utils.llm.memory.action import MemoryAction
 from utils.llm.memory.types import MemoryTurn
 from utils.llm.models import DisplayBlocks, MessageInput, MessageOrigin, TaskRequest
 from utils.llm.operation import (
     Capability,
+    Operation,
+    OperationRecord,
     OperationResult,
     OperationStatus,
     TaskStatus,
 )
-from utils.llm.task import collectOutput, runRequest
+from utils.llm.task import ForkStart, collectOutput, runRequest
 
 
 def _request(includeContext=False, *, chatID="100", memoryTurn=True, images=True):
@@ -99,7 +102,11 @@ def modelEnv(monkeypatch, contextStore):
     项是异常实例时，该次请求抛出它。env.requests 记录每次请求收到的参数。
     """
     env = SimpleNamespace()
-    env.modelInput = object()
+    # 真实 ModelInput：压缩器构造时要读它的字段估算输入体量（短内容不会触发压缩）
+    env.modelInput = ModelInput(
+        systemMessages=["系统指令"], userContent="用户输入",
+        model="test-model", maxTokens=1024, temperature=0.7,
+    )
     env.prepare = AsyncMock(return_value=env.modelInput)
     env.outputs = [_batch()]
     env.requests = []
@@ -235,6 +242,7 @@ async def test_run_task_prepares_model_input_from_request(modelEnv):
         images=[{"data": "image-data", "mimeType": "image/jpeg"}],
         memoryQuery=request.memoryQuery,
         extraBlocks=[(1, "扩展", "扩展内容")],
+        feedback="",
     )
 
 
@@ -248,18 +256,18 @@ async def test_run_task_passes_none_when_request_has_no_images_or_memory_turn(mo
     assert kwargs["memoryQuery"] is None
 
 
-async def test_run_task_feedback_is_used_for_this_task_only(modelEnv):
-    """反馈接在用户消息之后并写进记忆查询；保存的请求不变"""
+async def test_run_task_passes_feedback_to_input_preparation(modelEnv):
+    """反馈原样交给输入准备层（拼接由准备层负责）；保存的请求不变"""
     request = _request(includeContext=True)
     originalMessage = request.userMessage
 
     await runRequest(request, capabilities=[], feedback="  补充条件  ")
 
     args, kwargs = modelEnv.prepare.await_args
-    assert args[0] == originalMessage + "\n\n[背景信息补充：补充条件]"
-    assert "审核" not in args[0]
-    assert kwargs["memoryQuery"].feedbackText == "补充条件"
-    assert kwargs["memoryQuery"].turns == request.memoryQuery.turns
+    assert args[0] == originalMessage
+    assert kwargs["feedback"] == "  补充条件  "
+    assert kwargs["memoryQuery"] == request.memoryQuery
+    assert kwargs["memoryQuery"].feedbackText == ""
     assert request.userMessage == originalMessage
     assert request.memoryQuery.feedbackText == ""
 
@@ -609,6 +617,245 @@ async def test_runRequestHistoryReadFailureDegradesToNoBlock(modelEnv, contextSt
     historyLog.assert_awaited_once()
 
 
+# --- 分叉重试（fork 模式） ---
+
+def _forkStart(parentContextID: str, **overrides) -> "ForkStart":
+    fields = {
+        "parentContextID": parentContextID,
+        "sourceTaskID": "parent-task",
+        "sourceOperationIndex": 1,
+        "modelInput": ModelInput(
+            systemMessages=["系统指令"], userContent="原始问题",
+            model="test-model", maxTokens=1024, temperature=0.7,
+        ),
+        "retryNote": "[管理员重试指示]\n重做这条发言",
+    }
+    fields.update(overrides)
+    return ForkStart(**fields)
+
+
+async def _seedParentRecord(store, contextID: str) -> None:
+    await store.createTask(contextID, "parent-task")
+    await store.beginOperation(contextID, "parent-task", 1, "message", {"text": "旧发言"})
+    await store.finishOperation(contextID, "parent-task", 1, "done", {"modelText": "已发送"})
+
+
+async def test_runRequestForkReusesSnapshotWithoutPrepare(modelEnv, contextStore):
+    """fork 模式不重新准备输入：复用产生目标操作那次的输入、意图块接在 user 内容尾部、子上下文复制父记录"""
+    parentContext = await contextStore.createContext("100", shared=False)
+    await _seedParentRecord(contextStore, parentContext)
+    fork = _forkStart(parentContext)
+    modelEnv.outputs = [_batch()]
+
+    outcome = await runRequest(_request(), capabilities=[], fork=fork)
+
+    assert outcome.status == TaskStatus.COMPLETED
+    modelEnv.prepare.assert_not_awaited()
+    usedInput = modelEnv.requests[0].modelInput
+    assert usedInput is not fork.modelInput  # dataclasses.replace 产出新对象，不改动登记的原输入
+    assert usedInput.userContent == "原始问题\n\n[管理员重试指示]\n重做这条发言"
+    assert usedInput.systemMessages == ["系统指令"]
+
+    # 子上下文复制父上下文到分叉位置为止，不是聊天当前上下文
+    assert outcome.contextID != parentContext
+    copied = await contextStore.readRecords(outcome.contextID)
+    assert [row["position"] for row in copied] == [1]
+    assert copied[0]["taskID"] == "parent-task"
+
+
+async def test_runRequestForkDoesNotQueueOnSharedSerial(modelEnv, contextStore, monkeypatch):
+    """分叉得到的子上下文一次性使用：即使请求进共享上下文，也不建门排队"""
+    from contextlib import asynccontextmanager
+
+    parentContext = await contextStore.createContext("100", shared=True)
+    await _seedParentRecord(contextStore, parentContext)
+    realSlot = taskModule.executionSlot
+    gatedFlags = []
+
+    @asynccontextmanager
+    async def spySlot(contextID, gated=True):
+        gatedFlags.append(gated)
+        async with realSlot(contextID, gated=gated) as valid:
+            yield valid
+
+    monkeypatch.setattr(taskModule, "executionSlot", spySlot)
+    modelEnv.outputs = [_batch()]
+
+    outcome = await runRequest(
+        _request(includeContext=True), capabilities=[], fork=_forkStart(parentContext),
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert gatedFlags == [False]
+
+
+async def test_runRequestForkCarriesSourceIdentityAndInheritedPrefix(modelEnv, contextStore):
+    """能力收到的任务带来源定位；分叉继承的记录进入首次调用附录供模型接续"""
+    from utils.llm.operation.types import Operation, OperationRecord
+
+    parentContext = await contextStore.createContext("100", shared=False)
+    await _seedParentRecord(contextStore, parentContext)
+    inherited = (OperationRecord(
+        operation=Operation(index=1, name="message", args={"text": "旧发言"}, modelCall=1),
+        result=OperationResult(status=OperationStatus.DONE, modelText="已发送"),
+    ),)
+    handled = []
+    modelEnv.outputs = [_batch({"op": "probe", "value": "新发言"})]
+
+    outcome = await runRequest(
+        _request(),
+        capabilities=[_probeCapability("probe", handled)],
+        fork=_forkStart(parentContext, inheritedRecords=inherited, sourceTaskID="parent-task",
+                        sourceOperationIndex=1),
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    _, task = handled[0]
+    assert task.sourceTaskID == "parent-task"
+    assert task.sourceOperationIndex == 1
+    assert "旧发言" in modelEnv.requests[0].appendix
+
+
+# --- 工作上下文压缩（compact） ---
+
+async def test_makeCompactorThresholdAndOneShot(contextStore, monkeypatch):
+    """阈值按 system + 指令 + 附录的字符合计判断；一次压缩机会用掉后不再触发"""
+    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: 1000)
+    contextID = await contextStore.createContext("100")
+    modelInput = ModelInput(
+        systemMessages=["a" * 100], userContent="b" * 100,
+        model="test-model", maxTokens=16, temperature=0,
+    )
+    compactor = taskModule._makeCompactor(contextStore, contextID, "t1", modelInput)
+
+    # baseLen=200，threshold=1000*0.8=800：合计 799 不触发，800 触发
+    assert compactor.shouldCompact("c" * 599, "") is False
+    assert compactor.shouldCompact("c" * 600, "") is True
+
+    # 没有可压的前段（继承记录为空）时摘要不产出，一次机会随之耗尽
+    result = await compactor.compact(Operation(index=1, name="compact", args={}), ())
+    assert result.summary is None
+    assert result.kept == ()
+    assert compactor.shouldCompact("c" * 600, "") is False
+
+
+async def test_makeCompactorIgnoresImagePayloads(contextStore, monkeypatch):
+    """带图输入只按文本估长：base64 载荷不占文本容量，不把任务推向压缩阈值"""
+    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: 1000)
+    contextID = await contextStore.createContext("100")
+    modelInput = ModelInput(
+        systemMessages=["a" * 100],
+        userContent=[
+            {"type": "image_base64", "data": "9" * 900, "mimeType": "image/jpeg"},
+            {"type": "text", "text": "b" * 100},
+        ],
+        model="test-model", maxTokens=16, temperature=0,
+    )
+    compactor = taskModule._makeCompactor(contextStore, contextID, "t1", modelInput)
+
+    # 图片 900 字符不计，baseLen=200 与纯文本输入相同；若误把 base64 计入
+    # （len(str(list))），同样的附录长度就会越过阈值提前触发压缩
+    assert compactor.shouldCompact("c" * 599, "") is False
+    assert compactor.shouldCompact("c" * 600, "") is True
+
+
+async def _compactFork(contextStore) -> "ForkStart":
+    """父上下文两条记录 + 继承两条记录的分叉布局；小容量下首轮生成调用前就会压缩。"""
+    parentContext = await contextStore.createContext("100")
+    await contextStore.createTask(parentContext, "parent-task")
+    for index in (1, 2):
+        await contextStore.beginOperation(parentContext, "parent-task", index, "probe", {"step": index})
+        await contextStore.finishOperation(
+            parentContext, "parent-task", index, "done", {"modelText": f"结果{index}"},
+        )
+    inherited = tuple(
+        OperationRecord(
+            operation=Operation(index=index, name="probe", args={"step": index}),
+            result=OperationResult(status=OperationStatus.DONE, modelText=f"结果{index}"),
+        )
+        for index in (1, 2)
+    )
+    return _forkStart(
+        parentContext, inheritedRecords=inherited,
+        sourceTaskID="parent-task", sourceOperationIndex=2,
+    )
+
+
+async def test_runRequestCompactSummarizesInheritedRecords(modelEnv, contextStore, monkeypatch):
+    """输入超容量时压缩继承记录：发起摘要调用、操作记录换成摘要加尾部、持久层同步重排"""
+    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: 1)
+    fork = await _compactFork(contextStore)
+    modelEnv.outputs = ["用户请求查天气；第一步已完成。", _batch()]
+
+    outcome = await runRequest(_request(), capabilities=[], fork=fork)
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert outcome.modelCalls == 2    # 摘要 1 次 + 生成 1 次
+    summaryRequest, generateRequest = modelEnv.requests
+    assert summaryRequest.modelInput.systemMessages == taskModule._COMPACT_SYSTEM_MESSAGES
+    assert summaryRequest.instructions == []
+    assert "#1 probe" in summaryRequest.modelInput.userContent
+    assert "[前情摘要]" in generateRequest.appendix
+    assert "用户请求查天气" in generateRequest.appendix
+    assert "#1 probe" not in generateRequest.appendix    # 前段已折进摘要
+    assert "#2 probe" in generateRequest.appendix        # 尾部保留原文
+    # 压缩是真实操作记录：任务记录恰一条，序号接在继承序号之后
+    [compactRecord] = outcome.records
+    assert compactRecord.operation.name == "compact"
+    assert compactRecord.operation.index == 3
+    assert compactRecord.result.status == OperationStatus.DONE
+    assert compactRecord.result.modelText == "用户请求查天气；第一步已完成。"
+    # 持久层同步：子上下文 = 压缩操作行 + 保留的尾部行
+    rows = await contextStore.readRecords(outcome.contextID)
+    assert rows[0]["taskID"] == outcome.taskID
+    assert rows[0]["operationIndex"] == 3
+    assert rows[0]["status"] == "done"
+    assert rows[0]["content"] == {
+        "name": "compact", "args": {},
+        "result": {"modelText": "用户请求查天气；第一步已完成。", "display": ""},
+    }
+    assert [row["operationIndex"] for row in rows[1:]] == [2]
+
+
+async def test_runRequestCompactSummaryFailureContinuesUncompacted(modelEnv, contextStore, monkeypatch):
+    """摘要调用失败不阻断任务：记 WARNING 后按原样继续，本任务不再尝试压缩"""
+    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: 1)
+    fork = await _compactFork(contextStore)
+    modelEnv.outputs = [RuntimeError("provider down"), _batch()]
+
+    outcome = await runRequest(_request(), capabilities=[], fork=fork)
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert outcome.modelCalls == 2    # 摘要失败也计一次
+    summaryRequest, generateRequest = modelEnv.requests
+    assert "#1 probe" in summaryRequest.modelInput.userContent
+    assert "#1 probe" in generateRequest.appendix    # 未压缩，附录仍是完整继承记录
+    warnings = [
+        call for call in modelEnv.log.await_args_list
+        if call.args[0] == "LLM 工作上下文压缩摘要失败"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].args[2] == LogLevel.WARNING
+    # 持久层没有动过
+    rows = await contextStore.readRecords(outcome.contextID)
+    assert [row["operationIndex"] for row in rows] == [1, 2]
+
+
+async def test_runRequestCompactStorageFailureFailsTask(modelEnv, contextStore, monkeypatch):
+    """持久层压缩失败：任务失败并把原异常带回，生成调用没有发生"""
+    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: 1)
+    fork = await _compactFork(contextStore)
+    monkeypatch.setattr(contextStore, "compactContext", AsyncMock(side_effect=OSError("disk full")))
+    modelEnv.outputs = ["摘要正文", _batch()]
+
+    outcome = await runRequest(_request(), capabilities=[], fork=fork)
+
+    assert outcome.status == TaskStatus.FAILED
+    assert outcome.detail == "操作记录压缩失败"
+    assert isinstance(outcome.error, OSError)
+    assert len(modelEnv.requests) == 1    # 只有摘要调用，没有生成调用
+
+
 
 
 # ============================================================================
@@ -704,9 +951,8 @@ async def test_collect_output_passes_feedback_to_the_task(modelEnv):
     result = await collectOutput(request, feedback="补充条件")
 
     assert result.reply == "回复"
-    args, kwargs = modelEnv.prepare.await_args
-    assert args[0] == request.userMessage + "\n\n[背景信息补充：补充条件]"
-    assert kwargs["memoryQuery"].feedbackText == "补充条件"
+    kwargs = modelEnv.prepare.await_args.kwargs
+    assert kwargs["feedback"] == "补充条件"
 
 
 async def test_collect_output_raises_original_error_when_prepare_fails(modelEnv):

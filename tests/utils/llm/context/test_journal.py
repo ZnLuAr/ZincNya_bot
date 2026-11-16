@@ -195,3 +195,61 @@ async def test_historyBlockReadFailureReturnsNone(journalEnv, monkeypatch):
 
     assert await buildHistoryBlock(store, journal.contextID) is None
     historyLog.assert_awaited_once()
+
+
+async def test_historyBlockRendersCompactRecord(journalEnv):
+    """压缩操作记录渲染为 [前情摘要] 块：不套操作序号与状态行；保留尾部照常渲染。"""
+    journal, store, db = journalEnv
+    for index, value in ((1, "a"), (2, "b")):
+        operation = Operation(index=index, name="echo", args={"v": value})
+        await journal.beforeOperation(operation)
+        await journal.afterOperation(OperationRecord(
+            operation=operation,
+            result=OperationResult(status=OperationStatus.DONE, modelText=f"收到 {value}"),
+        ))
+
+    await store.compactContext(journal.contextID, journal.taskID, 3, 2, "用户请求查天气；查询已完成")
+
+    block = await buildHistoryBlock(store, journal.contextID)
+
+    assert block is not None
+    _, _, text = block
+    assert "[前情摘要]" in text
+    assert "用户请求查天气；查询已完成" in text
+    # 前段操作行被压缩记录替换（不再出现 #1）；保留尾部按重排后的位置照常渲染
+    assert "#1 echo" not in text
+    assert "#2 echo → 已完成" in text
+
+
+async def test_historyBlockRendersLegacySummaryRow(journalEnv):
+    """旧版写出的摘要行（name=summary、正文在 args.text）读取时同样渲染，老库零迁移。"""
+    journal, store, db = journalEnv
+    for index, value in ((1, "a"), (2, "b")):
+        operation = Operation(index=index, name="echo", args={"v": value})
+        await journal.beforeOperation(operation)
+        await journal.afterOperation(OperationRecord(
+            operation=operation,
+            result=OperationResult(status=OperationStatus.DONE, modelText=f"收到 {value}"),
+        ))
+
+    # 直接落一行旧版压缩写出的摘要行（新版已不再写这种行，只能原生 SQL 构造）
+    def plantLegacyRow(conn):
+        conn.execute(
+            "DELETE FROM records WHERE contextID=? AND position=1", (journal.contextID,),
+        )
+        conn.execute(
+            "INSERT INTO records VALUES (?, ?, ?, ?, 'operation', 'done', ?, ?)",
+            (journal.contextID, 1, "context-summary", 1,
+             store._encode({"name": "summary", "args": {"text": "旧库摘要正文"}}), 123.0),
+        )
+
+    await db.run(plantLegacyRow)
+
+    block = await buildHistoryBlock(store, journal.contextID)
+
+    assert block is not None
+    _, _, text = block
+    assert "[前情摘要]" in text
+    assert "旧库摘要正文" in text
+    assert "#1 echo" not in text
+    assert "#2 echo → 已完成" in text

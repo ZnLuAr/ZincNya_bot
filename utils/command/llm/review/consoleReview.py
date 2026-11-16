@@ -14,9 +14,9 @@ from utils.llm.review.actions import (
     reviewCancel,
     reviewEditSubmit,
     reviewRetry,
-    reviewRetryWithFeedback,
     reviewSend,
 )
+from utils.llm.review.cards import formatForkOutcome
 from utils.llm.review.console import formatReviewItemText, getReviewItemActions
 from utils.llm.review.items import canEditReviewItem, canRetryReviewItem
 from utils.llm.state import getReviewQueue
@@ -108,11 +108,17 @@ async def handleConsoleReview(bot):
             queue.put_nowait(item)
             return
 
-        print("[审核] 重新生成……")
+        print("[审核] 分叉重试中……")
         try:
-            newQueueItem = await reviewRetry(item)
-            queue.put_nowait(newQueueItem)
-            print("[审核] 已重新生成，再次输入 /llm review 就可以查看了\n")
+            outcome = await reviewRetry(
+                item,
+                bot=bot, botData={},
+                autoMode="console", opsList=[item["opsID"]],
+                logLabel="console retry",
+            )
+            # 原项放回队列保持可批准 / 取消；分叉任务的新发言自行入队
+            queue.put_nowait(item)
+            print(f"[审核] 已分叉 → {formatForkOutcome(outcome)}\n")
         except Exception as e:
             print(f"[审核] 重试失败：{e}\n")
             queue.put_nowait(item)
@@ -126,11 +132,17 @@ async def handleConsoleReview(bot):
         print("请输入背景信息补充（Alt+Enter 提交，:q 取消）:")
         feedback = await asyncMultilineInput(prompt=">> ", continuation_prompt=".. ")
         if feedback.strip() and feedback.strip() != ":q":
-            print("[审核] 重新生成……")
+            print("[审核] 分叉重试中……")
             try:
-                newQueueItem = await reviewRetryWithFeedback(item, feedback.rstrip('\n'))
-                queue.put_nowait(newQueueItem)
-                print("[审核] 已重新生成，再次输入 /llm review 就可以查看了\n")
+                outcome = await reviewRetry(
+                    item,
+                    bot=bot, botData={},
+                    autoMode="console", opsList=[item["opsID"]],
+                    feedback=feedback.rstrip('\n'),
+                    logLabel="console feedback retry",
+                )
+                queue.put_nowait(item)
+                print(f"[审核] 已分叉 → {formatForkOutcome(outcome)}\n")
             except Exception as e:
                 print(f"[审核] 重试失败：{e}\n")
                 queue.put_nowait(item)

@@ -82,7 +82,7 @@ async def runMainLoop(bot, targetChatID: str, ui, shutdownEvent) -> dict | None:
         # 编辑模式提交 → 放回审核队列，不直接发送
         if _reviewEditItem is not None:
             from utils.command.llm import handleChatScreenEditSubmit
-            await handleChatScreenEditSubmit(_reviewEditItem, userInput.rstrip('\n'), ui)
+            await handleChatScreenEditSubmit(_reviewEditItem, userInput.rstrip('\n'), bot, ui)
             _reviewEditItem = None
             continue
 

@@ -45,6 +45,8 @@ class TaskInfo:
     chatID / userID / triggerMessageID 由入口在权限校验后填入；模型输出里出现的
     任何 ID 都不能替代它们。stopEvent 由控制入口置位，循环在每次模型调用和每个
     操作开始前检查，模型无法清除。
+    contextID 在工作上下文创建后由任务入口回填；sourceTaskID / sourceOperationIndex
+    标记分叉来源（空 / 0 表示非分叉任务），供审核卡展示来源。
     """
 
     taskID: str
@@ -52,6 +54,9 @@ class TaskInfo:
     userID: int | str | None = None
     triggerMessageID: int | None = None
     includeContext: bool = False
+    contextID: str = ""
+    sourceTaskID: str = ""
+    sourceOperationIndex: int = 0
     stopEvent: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -138,3 +143,36 @@ class OperationJournal(Protocol):
     async def beforeOperation(self, operation: Operation) -> None: ...
 
     async def afterOperation(self, record: OperationRecord) -> None: ...
+
+
+
+
+# 压缩操作在记录里的 name；循环构造压缩操作、渲染层按它识别压缩行、
+# 持久层写入摘要行时用它当操作名——三处共用同一个名字
+COMPACT_OPERATION_NAME = "compact"
+
+
+@dataclass(frozen=True, kw_only=True)
+class CompactionResult:
+    """一次工作上下文压缩的结果；summary 为 None 表示没有产生摘要。"""
+
+    summary: OperationRecord | None      # 压缩操作记录（name=COMPACT_OPERATION_NAME）
+    kept: tuple[OperationRecord, ...]    # 保留的尾部记录（原 operation.index 不变）
+
+
+class TaskCompactor(Protocol):
+    """
+    工作上下文压缩的接口，由任务入口构造、循环在每次调用模型前询问。
+
+    shouldCompact 同步判断输入是否超过容量阈值（instructionsText 是操作说明的
+    合并文本，appendixText 是操作记录渲染）；compact 把较早一段记录摘要成一条
+    真实操作记录（operation 由循环传入，携带真实序号与摘要调用的编号），并把
+    压缩结果写进持久层。摘要调用失败时 compact 返回 summary=None（循环照常
+    继续本次模型调用）；持久化失败抛出的异常由循环按任务失败处理。
+    """
+
+    def shouldCompact(self, instructionsText: str, appendixText: str) -> bool: ...
+
+    async def compact(
+        self, operation: Operation, records: tuple[OperationRecord, ...],
+    ) -> CompactionResult: ...

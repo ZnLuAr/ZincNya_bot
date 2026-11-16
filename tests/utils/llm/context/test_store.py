@@ -146,7 +146,7 @@ async def test_ForkSnapshotSurvivesParentChangesAndDeletion(storeEnv):
     await store.beginOperation(contextID, taskID, 1, "first", {"x": 1})
     await store.finishOperation(contextID, taskID, 1, "done", {"answer": 2})
     await store.beginOperation(contextID, taskID, 2, "second", {})
-    forkID = await store.forkContext(contextID, 1)
+    forkID = await store.forkContext(contextID, taskID, 1)
     childRecords = await store.readRecords(forkID)
     assert len(childRecords) == 1
     assert childRecords[0]["taskID"] == taskID
@@ -168,28 +168,35 @@ async def test_ForkExecutingSnapshotRemainsIndependent(storeEnv):
     store, _, _ = storeEnv
     contextID, taskID = await newTask(store)
     await store.beginOperation(contextID, taskID, 1, "tool", {})
-    childID = await store.forkContext(contextID, 1)
+    childID = await store.forkContext(contextID, taskID, 1)
     await store.finishTask(taskID, "interrupted", 0)
     assert (await store.readRecords(childID))[0]["status"] == "executing"
     await store.deleteContext(contextID)
     assert (await store.readRecords(childID))[0]["status"] == "executing"
 
 
-@pytest.mark.parametrize("position", [-1, 1, 100, True, "0"])
-async def test_ForkRejectsInvalidPositionWithoutPausing(storeEnv, position):
+@pytest.mark.parametrize("operationIndex", [0, -1, 1, 100, True, "1"])
+async def test_ForkRejectsInvalidOrUnknownOperationWithoutPausing(storeEnv, operationIndex):
+    """非法序号与不存在的操作（含空上下文）都拒绝，存储不进入暂停态"""
     store, _, _ = storeEnv
     contextID = await store.createContext("chat")
     with pytest.raises(ContextStorageError):
-        await store.forkContext(contextID, position)
+        await store.forkContext(contextID, "any-task", operationIndex)
     store.requireWritable()
 
 
-async def test_ForkZeroCreatesEmptyIndependentContext(storeEnv):
+async def test_HasOperationReportsExistence(storeEnv):
+    """按任务与操作序号查存在性（审核分叉重试前预检用）；被压缩清理后返回 False"""
     store, _, _ = storeEnv
-    contextID = await store.createContext("chat", shared=True)
-    childID = await store.forkContext(contextID, 0)
-    assert await store.readRecords(childID) == []
-    assert await store.createContext("chat", shared=True) == contextID
+    contextID, taskID = await newTask(store)
+    await store.beginOperation(contextID, taskID, 1, "first", {})
+    await store.finishOperation(contextID, taskID, 1, "done", {})
+
+    assert await store.hasOperation(contextID, taskID, 1) is True
+    # 任务里没有这个序号
+    assert await store.hasOperation(contextID, taskID, 2) is False
+    # 别的任务的序号不算命中
+    assert await store.hasOperation(contextID, str(uuid4()), 1) is False
 
 
 async def test_DeleteRunningTaskIsRejectedWithoutPausing(storeEnv):
@@ -240,7 +247,7 @@ async def test_CorruptCiphertextRaisesExplicitError(storeEnv, badContent):
     with pytest.raises(ContextStorageError):
         await store.readRecords(contextID)
     with pytest.raises(ContextStorageError):
-        await store.forkContext(contextID, 1)
+        await store.forkContext(contextID, taskID, 1)
     assert len(await queryRows(db, "SELECT * FROM contexts")) == 1
 
 
@@ -382,3 +389,106 @@ async def test_InvalidTaskStatusIsRejectedWithoutPausing(storeEnv, status):
     with pytest.raises(ContextStorageError):
         await store.finishTask(taskID, status, 0)
     store.requireWritable()
+
+
+async def test_ForkResolvesIdentityAsQueryKey(storeEnv):
+    """分叉点按操作身份解析：身份不存在时拒绝，同一身份可重复分叉出不同子上下文。"""
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    await store.beginOperation(contextID, taskID, 1, "first", {})
+
+    # 任务里没有这个序号；别的任务的身份也不算命中
+    with pytest.raises(ContextStorageError):
+        await store.forkContext(contextID, taskID, 2)
+    with pytest.raises(ContextStorageError):
+        await store.forkContext(contextID, str(uuid4()), 1)
+    store.requireWritable()
+
+    childID = await store.forkContext(contextID, taskID, 1)
+    assert len(await store.readRecords(childID)) == 1
+    assert await store.forkContext(contextID, taskID, 1) != childID
+
+
+async def test_CompactReplacesPrefixWithCompactRow(storeEnv):
+    store, db, path = storeEnv
+    contextID, taskID = await newTask(store)
+    for index in (1, 2, 3):
+        await store.beginOperation(contextID, taskID, index, "op", {"n": index})
+        await store.finishOperation(contextID, taskID, index, "done", {"answer": index})
+    before = await store.readRecords(contextID)
+
+    await store.compactContext(contextID, taskID, 4, 2, "摘要保密正文")
+
+    records = await store.readRecords(contextID)
+    assert [row["position"] for row in records] == [1, 2, 3]
+    compactRow = records[0]
+    assert compactRow["taskID"] == taskID
+    assert compactRow["operationIndex"] == 4
+    assert compactRow["kind"] == "operation"
+    assert compactRow["status"] == "done"
+    assert compactRow["content"] == {
+        "name": "compact", "args": {},
+        "result": {"modelText": "摘要保密正文", "display": ""},
+    }
+    # 保留行 operationIndex 不重排，加密 blob 直接复制（内容与压缩前逐字节一致）
+    assert [(row["operationIndex"], row["content"]) for row in records[1:]] == [
+        (2, before[1]["content"]),
+        (3, before[2]["content"]),
+    ]
+    # 被压缩掉的操作不再能定位（分叉重试预检时返回 False）；压缩操作
+    # 可按身份定位，与普通操作一致
+    assert await store.hasOperation(contextID, taskID, 1) is False
+    assert await store.hasOperation(contextID, taskID, 2) is True
+    assert await store.hasOperation(contextID, taskID, 4) is True
+    # 分叉照常可用：从压缩行之后分叉，子上下文继承压缩行
+    forkID = await store.forkContext(contextID, taskID, 2)
+    assert [row["position"] for row in await store.readRecords(forkID)] == [1, 2]
+    # 新操作接续压缩行序号之后（压缩行与普通行共用唯一键空间）
+    await store.beginOperation(contextID, taskID, 5, "next", {})
+    assert [row["position"] for row in await store.readRecords(contextID)] == [1, 2, 3, 4]
+    # 二次压缩：前段只剩压缩行仍算有前段，新序号不与已占序号冲突
+    await store.compactContext(contextID, taskID, 6, 2, "二次摘要")
+    assert len(await store.readRecords(contextID)) == 4
+    # 摘要正文落盘为密文
+    for source in path.parent.glob("contexts.db*"):
+        assert "摘要保密正文".encode() not in source.read_bytes()
+
+
+@pytest.mark.parametrize("taskOverride, operationIndex, keepFrom, summaryText", [
+    ("", 9, 1, "x"),          # 没有前段
+    ("", 9, 2, "x"),          # 没有尾部（唯一一条被划进前段）
+    ("", 9, 100, "x"),        # 保留位置越界
+    ("", 9, "2", "x"),        # 保留位置类型错
+    ("", 9, True, "x"),       # bool 不算整数
+    ("", 9, 2, ""),           # 摘要正文为空
+    ("", 9, 2, None),         # 摘要正文类型错
+    ("", 0, 2, "x"),          # 操作序号非正整数
+    ("", "9", 2, "x"),        # 操作序号类型错
+    ("", 1, 2, "x"),          # 操作序号已被同任务操作占用
+    ("other-task", 9, 2, "x"),   # 任务不属于本上下文
+])
+async def test_CompactRejectsInvalidInputsWithoutPausing(
+    storeEnv, taskOverride, operationIndex, keepFrom, summaryText,
+):
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    await store.beginOperation(contextID, taskID, 1, "only", {})
+    with pytest.raises(ContextStorageError):
+        await store.compactContext(
+            contextID, taskOverride or taskID, operationIndex, keepFrom, summaryText,
+        )
+    store.requireWritable()
+    assert len(await store.readRecords(contextID)) == 1
+
+
+async def test_CompactRejectsFinishedTaskWithoutPausing(storeEnv):
+    """压缩要求任务仍在运行：已结束的任务不接收压缩。"""
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    await store.beginOperation(contextID, taskID, 1, "only", {})
+    await store.finishTask(taskID, "completed", 1)
+
+    with pytest.raises(ContextStorageError):
+        await store.compactContext(contextID, taskID, 9, 2, "x")
+    store.requireWritable()
+    assert len(await store.readRecords(contextID)) == 1

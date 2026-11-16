@@ -383,10 +383,9 @@ class TestMemoryQueryWiring:
         assert request.extraBlocks == ((200, "工具", "工具说明"),)
         assert request.origin is messages[-1].origin
         entry = pipeline.context.bot_data[replyReviewKey(_CHAT_ID, 501)]
-        assert entry["memoryQuery"] == memoryQuery
+        # 快照不再冗余拷贝 memoryQuery / includeContext：经 request 原对象即可取
         assert entry["request"] is request
         assert entry["originalMsg"] == request.displayOriginalMsg
-        assert entry["includeContext"] is True
 
 
 async def test_message_handler_reaches_real_debounce_queue(mockUpdate, mockContext):
@@ -512,7 +511,6 @@ class TestCapabilityWiring:
             entry = pipeline.context.bot_data[replyReviewKey(_CHAT_ID, reviewMsgID)]
             assert entry["reply"] == _REPLY_TEXT
             assert entry["opsID"] == opsID
-            assert entry["autoMode"] == "off"
             assert entry["triggerMsgID"] == _TRIGGER_MSG_ID
             assert entry["request"] is task.request
         bot.set_message_reaction.assert_awaited_once()

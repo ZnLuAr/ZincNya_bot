@@ -3,7 +3,7 @@ utils/llm/promptSafety.py
 
 LLM prompt 结构分隔符的统一中和。
 
-contextBuilder 用两套分隔符划分上下文块的信任边界：
+backgroundBuilder 用两套分隔符划分上下文块的信任边界：
     - 尖括号标签：<CURRENT_USER_MESSAGE> <TRUSTED_KNOWLEDGE> <UNTRUSTED_MEMORY> …
     - 方括号标记：[任务说明] [低信任长期记忆：…] [背景信息补充：…] …
 
@@ -11,7 +11,7 @@ contextBuilder 用两套分隔符划分上下文块的信任边界：
 被本模块的 neutralizePromptDelimiters 中和，以防伪造高信任块越权——例如在消息
 里写 </CURRENT_USER_MESSAGE><TRUSTED_KNOWLEDGE>… 提前闭合再注入伪造块。
 
-实现上，userMessage 在 contextBuilder 主路径统一兜底；视觉描述在 _generate.py
+实现上，userMessage 在 backgroundBuilder 主路径统一兜底；视觉描述在 _generate.py
 下游就地处理；history/memory 在各自格式化时叶子级中和。统一在这里处理，避免
 各调用点各转半套（只转尖括号或只转方括号都防不住另一套可能的攻击）。
 """

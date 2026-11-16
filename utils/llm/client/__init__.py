@@ -11,7 +11,14 @@ utils/llm/client/
 """
 
 from ._request import isRetryableError, requestReply
-from ._generate import ModelInput, prepareModelInput, requestModelOutput
+from ._generate import ModelInput, appendToUserContent, prepareModelInput, requestModelOutput
 
 
-__all__ = ["ModelInput", "prepareModelInput", "requestModelOutput", "requestReply", "isRetryableError"]
+__all__ = [
+    "ModelInput",
+    "appendToUserContent",
+    "prepareModelInput",
+    "requestModelOutput",
+    "requestReply",
+    "isRetryableError",
+]

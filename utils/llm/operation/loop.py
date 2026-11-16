@@ -17,12 +17,14 @@ from utils.core.logger import logSystemEvent, LogLevel
 from .parser import BatchFormatError, parseBatch
 from .prompt import buildOperationInstructions, renderAppendix
 from .types import (
+    COMPACT_OPERATION_NAME,
     Capability,
     Operation,
     OperationJournal,
     OperationRecord,
     OperationResult,
     OperationStatus,
+    TaskCompactor,
     TaskInfo,
     TaskOutcome,
     TaskStatus,
@@ -46,6 +48,9 @@ async def runTask(
     callModel: Callable[..., Awaitable[str]],
     maxModelCalls: int = LLM_TASK_MAX_MODEL_CALLS,
     journal: OperationJournal | None = None,
+    inheritedRecords: tuple[OperationRecord, ...] = (),
+    recordsOut: list[OperationRecord] | None = None,
+    compactor: TaskCompactor | None = None,
 ) -> TaskOutcome:
     """
     运行一个任务直到结束。
@@ -57,6 +62,16 @@ async def runTask(
                    instructions 是操作说明（进 system 消息），appendix 是操作记录与
                    未执行原因（附在 user 内容末尾，首次调用为空串）
         journal: 执行前后保存操作与结果；保存失败结束任务并保留已发生的实际结果
+        inheritedRecords: 分叉继承的操作记录（分叉点之前的全部记录）。它们在每次
+                   模型输入里持续可见，但不属于本任务——TaskOutcome 与统计只含
+                   新操作，新操作序号从继承记录的最大序号之后接续
+        recordsOut: 调用方传入的列表。开头补入继承记录，此后每个完成的操作
+                   （含压缩记录）都追加进去——任务运行中的取用方（审核分叉
+                   重试）读它，得到的就是任务到那时为止的全部记录
+        compactor: 工作上下文压缩器。每次调用模型前检查输入是否超容量，超了先
+                   压缩：模型输入里的操作记录换成「摘要 + 保留尾部」，压缩本身
+                   作为一条真实操作记录（name=COMPACT_OPERATION_NAME）计入本任务
+                   记录与 recordsOut
 
     模型请求抛出的异常不向外抛，记入 TaskOutcome.error；CancelledError 照常传播。
     """
@@ -77,7 +92,14 @@ async def runTask(
         descriptions.append(description)
     instructions = buildOperationInstructions(descriptions)
 
+    # records 收本任务的新操作（交回 TaskOutcome 与统计）；renderRecords 是渲染
+    # 进模型输入的操作记录，从继承记录起步、随新操作增长；recordsOut 是与
+    # 调用方共用的列表（开头含分叉继承的记录），任务运行中审核分叉重试取它即是全部进度
     records: list[OperationRecord] = []
+    renderRecords: list[OperationRecord] = [*inheritedRecords]
+    nextIndex = max((record.operation.index for record in inheritedRecords), default=0) + 1
+    if recordsOut is not None:
+        recordsOut.extend(inheritedRecords)
     rejectReason = ""
     modelCalls = 0
 
@@ -99,12 +121,50 @@ async def runTask(
                 await _logAborted(task, modelCalls, maxModelCalls, "LLM 工作上下文存储不可用", "调用前", e)
                 return _outcome(TaskStatus.FAILED, "工作上下文存储不可用", e)
 
-        # ── 调用模型 ──
+        # ── 调用模型（操作记录渲染超出容量时先压缩） ──
+        appendixText = renderAppendix(renderRecords, rejectReason)
+        # 没有记录可压（首轮且无继承记录）时不进入压缩：压无可压，只会白占
+        # 一次模型调用额度并耗尽本任务唯一的压缩机会
+        if (
+            compactor is not None
+            and renderRecords
+            and modelCalls + 2 <= maxModelCalls
+            and compactor.shouldCompact("\n".join(instructions), appendixText)
+        ):
+            # 压缩是一条真实操作记录：循环先把下一个序号分配给它、再发起压缩，
+            # 此后它是本任务的最大序号，新操作从它之后接续。摘要没产出时这个
+            # 序号也不复用——压缩器内部可能已把它写进数据库，再用会因序号
+            # 重复被数据库唯一约束拒绝
+            operation = Operation(
+                index=nextIndex, name=COMPACT_OPERATION_NAME, args={},
+                modelCall=modelCalls + 1,
+            )
+            nextIndex += 1
+            try:
+                compacted = await compactor.compact(operation, tuple(renderRecords))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                await _logAborted(
+                    task, modelCalls, maxModelCalls, "LLM 操作记录压缩失败",
+                    "压缩操作记录时", e,
+                )
+                return _outcome(TaskStatus.FAILED, "操作记录压缩失败", e)
+            # 摘要调用计入调用上限；摘要没产出（无前段可压 / 摘要失败）也占用一次
+            modelCalls += 1
+            if compacted.summary is not None:
+                # 摘要产出即成为一条已完成的操作：本任务记录与 recordsOut 从此都含它
+                records.append(compacted.summary)
+                if recordsOut is not None:
+                    recordsOut.append(compacted.summary)
+                renderRecords = [compacted.summary, *compacted.kept]
+                appendixText = renderAppendix(renderRecords, rejectReason)
+
         modelCalls += 1
         try:
             output = await callModel(
                 instructions=instructions,
-                appendix=renderAppendix(records, rejectReason),
+                appendix=appendixText,
             )
         except asyncio.CancelledError:
             raise
@@ -140,7 +200,8 @@ async def runTask(
         # ── 按序处理：前一个没成功，后面的不再开始 ──
         batchSucceeded = True
         for name, args in batch.operations:
-            operation = Operation(index=len(records) + 1, name=name, args=args, modelCall=modelCalls)
+            operation = Operation(index=nextIndex, name=name, args=args, modelCall=modelCalls)
+            nextIndex += 1
             stoppedBeforeExecution = False
 
             if not batchSucceeded:
@@ -166,6 +227,9 @@ async def runTask(
 
             record = OperationRecord(operation=operation, result=result)
             records.append(record)
+            renderRecords.append(record)
+            if recordsOut is not None:
+                recordsOut.append(record)
             if journal is not None:
                 try:
                     await journal.afterOperation(record)

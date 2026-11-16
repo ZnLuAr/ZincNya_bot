@@ -22,11 +22,11 @@ from telegram.ext import ContextTypes, CallbackQueryHandler
 from config import Permission, TG_MESSAGE_MAX_LEN
 
 from utils.core.errorDecorators import handleTelegramErrors
-from utils.llm.capability import submitMemoryAction
-from utils.llm.models import DisplayBlocks
+from utils.llm.config import getAutoMode
 from utils.llm.memory.action import MemoryAction, MemoryActionContext, executeAction
-from utils.llm.review.actions import refreshMemoryReviewItem, reviewRetry, reviewRetryWithFeedback
+from utils.llm.review.actions import refreshMemoryReviewItem, reviewRetry
 from utils.llm.review.cards import (
+    formatForkOutcome,
     formatReviewText,
     renderMemoryReviewCard,
     renderOriginalMsgBlock,
@@ -42,6 +42,7 @@ from utils.llm.review.items import (
     replyReviewKey,
 )
 from utils.core.logger import logAction, LogLevel, LogChildType, logSystemEvent
+from utils.llm.statusCards import STATUS_PREVIEW_LEN, finalizeTaskStatusCards, sendTaskStatusCards
 from utils.operators import hasPermission
 from utils.telegramHelpers import escapeHtml, safeEditMessage, sendLLMReply
 
@@ -117,36 +118,17 @@ async def handleEditReply(message, context: ContextTypes.DEFAULT_TYPE) -> bool:
 
 
 
-def _makeTelegramDispatcher(context, *, autoMode: str, displayBlocks: DisplayBlocks | None = None):
-    """
-    构造 Telegram 端的 memoryDispatcher：把审核重试产生的记忆操作逐个交给
-    submitMemoryAction，由当前审核人审核（console 模式进控制台队列，其余发审核卡）。
+def _makeStatusCardCallbacks(context, request, opsList: list):
+    """把状态卡投递 / 收尾包成分叉重试的 startCards / finishCards 回调。"""
+    preview = truncateCardText(request.displayOriginalMsg, STATUS_PREVIEW_LEN)
 
-    重试路径固定 respectAutoApprove=False：不读 memoryAutoApprove，始终走审核；
-    首次生成才读这个开关。displayBlocks 随审核卡透传（None 走退化渲染）。
-    """
-    async def _dispatcher(actions, *, chatID, originalMsg, opsID, userID, logLabel):
-        for action in actions:
-            await submitMemoryAction(
-                action,
-                bot=context.bot,
-                botData=context.bot_data,
-                autoMode=autoMode,
-                opsList=[opsID],
-                chatID=chatID,
-                userID=userID,
-                originalMsg=originalMsg,
-                displayBlocks=displayBlocks,
-                respectAutoApprove=False,
-            )
-        if actions:
-            tail = "已加入 console 审核队列" if autoMode == "console" else "已发送 Telegram 审核"
-            await logSystemEvent(
-                f"LLM {logLabel} 生成记忆操作",
-                f"{len(actions)} 个操作{tail}",
-                LogLevel.INFO,
-            )
-    return _dispatcher
+    async def startCards(taskID: str) -> list:
+        return await sendTaskStatusCards(context, request, taskID, opsList)
+
+    async def finishCards(cards: list, outcome) -> None:
+        await finalizeTaskStatusCards(context, cards, outcome, preview=preview)
+
+    return startCards, finishCards
 
 
 
@@ -206,19 +188,24 @@ async def handleReviewCallback(update: Update, context: ContextTypes.DEFAULT_TYP
         await logAction("System", "", f"生成的消息：{reviewData['reply']}", LogLevel.INFO, LogChildType.LAST_CHILD)
 
     elif action == "retry":
-        # 中间态：禁用按钮，提示正在重新生成（与 :fb 路径同款交互——生成期间不可重复点击）
+        # 中间态：禁用按钮，提示正在分叉重试（与 :fb 路径同款交互——生成期间不可重复点击）
         generatingText = formatReviewText(
             reviewData["originalMsg"], reviewData["reply"], reviewData.get("displayBlocks"),
-        ) + "\n\n🔄 正在重新生成..."
+        ) + "\n\n🔄 正在分叉重试..."
         await safeEditMessage(query.message, generatingText, parse_mode="HTML")
 
         try:
-            newItem = await reviewRetry(
+            startCards, finishCards = _makeStatusCardCallbacks(
+                context, reviewData["request"], [reviewData["opsID"]],
+            )
+            outcome = await reviewRetry(
                 reviewData,
-                memoryDispatcher=_makeTelegramDispatcher(
-                    context, autoMode=reviewData.get("autoMode", "console"),
-                    displayBlocks=reviewData.get("displayBlocks"),
-                ),
+                bot=context.bot,
+                botData=context.bot_data,
+                autoMode=getAutoMode(),
+                opsList=[reviewData["opsID"]],
+                startCards=startCards,
+                finishCards=finishCards,
                 logLabel="retry",
             )
         except Exception as e:
@@ -238,31 +225,18 @@ async def handleReviewCallback(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
             return
 
-        # 成功但生成为空：不放行空的 reply（保留旧回复供发送/再试），恢复卡片并提示
-        # （与 :fb 路径同款）
-        if not newItem["reply"].strip():
-            emptyText, emptyMarkup = renderReviewCard(
-                reviewData["originalMsg"], reviewData["reply"], chatID,
-                suffix="\n\n⚠️ 重新生成是空的喵，再试一次吧",
-                displayBlocks=reviewData.get("displayBlocks"),
-            )
-            await safeEditMessage(query.message, emptyText, reply_markup=emptyMarkup, parse_mode="HTML")
-            await logSystemEvent(
-                "LLM 审核重试生成为空",
-                f"chatID={chatID}",
-                LogLevel.WARNING,
-            )
-            return
-
-        textRetry, markupRetry = renderReviewCard(
-            reviewData["originalMsg"], newItem["reply"], chatID,
+        # 分叉完成：新发言走自己的新审核卡，原卡保持可批准 / 取消并标注去向
+        forkText, forkMarkup = renderReviewCard(
+            reviewData["originalMsg"], reviewData["reply"], chatID,
+            suffix=f"\n\n↪ 已分叉重试：{escapeHtml(formatForkOutcome(outcome))}",
             displayBlocks=reviewData.get("displayBlocks"),
         )
-        await safeEditMessage(query.message, textRetry, reply_markup=markupRetry, parse_mode="HTML")
-        context.bot_data[key]["reply"] = newItem["reply"]
-        context.bot_data[key]["memoryQuery"] = newItem.get("memoryQuery")
-        await logAction("System", f"LLM 生成内容审核重试：{chatID}", f"原文：{reviewData['originalMsg']}", LogLevel.INFO, LogChildType.WITH_CHILD)
-        await logAction("System", "", f"生成的消息：{newItem['reply']}", LogLevel.INFO, LogChildType.LAST_CHILD)
+        await safeEditMessage(query.message, forkText, reply_markup=forkMarkup, parse_mode="HTML")
+        await logAction(
+            "System", f"LLM 生成内容审核重试：{chatID}",
+            f"已分叉重试，{formatForkOutcome(outcome)}；原文：{reviewData['originalMsg']}",
+            LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
+        )
 
     elif action == "cancel":
         await safeEditMessage(query.message, "[已取消]", parse_mode="HTML")
@@ -382,9 +356,9 @@ async def handleFeedbackRetry(message, context: ContextTypes.DEFAULT_TYPE) -> bo
     处理 ops 对审核消息的 :fb 补充反馈重试
     返回 True 表示消息已处理，调用方应 return
 
-    委托 utils.llm.review.actions.reviewRetryWithFeedback 完成生成与记忆操作分发，
-    本函数只负责 TG 卡片交互（正在生成中间态、成功/失败回填、:fb 消息清理）。
-    反馈超长由 reviewRetryWithFeedback 抛 ValueError（友好提示），在此恢复卡片。
+    委托 utils.llm.review.actions.reviewRetry（feedback 参数）完成分叉重试，本函数
+    只负责 TG 卡片交互（正在生成中间态、成功/失败回执、:fb 消息清理）。
+    反馈超长由 reviewRetry 抛 ValueError（友好提示），在此恢复卡片。
 
     安全约束：
         - 只有拥有 Permission.LLM 的 ops 本人才能补充反馈
@@ -419,10 +393,10 @@ async def handleFeedbackRetry(message, context: ContextTypes.DEFAULT_TYPE) -> bo
     originalMsg = reviewData["originalMsg"]
     currentReply = reviewData["reply"]
 
-    # 中间态：禁用按钮，提示正在根据补充信息重新生成（纯文本，无 markup）
+    # 中间态：禁用按钮，提示正在根据补充信息分叉重试（纯文本，无 markup）
     generatingText = (
         formatReviewText(originalMsg, currentReply, reviewData.get("displayBlocks"))
-        + "\n\n🔄 正在根据补充信息重新生成..."
+        + "\n\n🔄 正在根据补充信息分叉重试..."
     )
     await context.bot.edit_message_text(
         chat_id=senderID,
@@ -433,13 +407,18 @@ async def handleFeedbackRetry(message, context: ContextTypes.DEFAULT_TYPE) -> bo
     )
 
     try:
-        newItem = await reviewRetryWithFeedback(
+        startCards, finishCards = _makeStatusCardCallbacks(
+            context, reviewData["request"], [reviewData["opsID"]],
+        )
+        outcome = await reviewRetry(
             reviewData,
-            feedback,
-            memoryDispatcher=_makeTelegramDispatcher(
-                context, autoMode=reviewData.get("autoMode", "console"),
-                displayBlocks=reviewData.get("displayBlocks"),
-            ),
+            bot=context.bot,
+            botData=context.bot_data,
+            autoMode=getAutoMode(),
+            opsList=[reviewData["opsID"]],
+            feedback=feedback,
+            startCards=startCards,
+            finishCards=finishCards,
             logLabel="feedback retry",
         )
     except Exception as e:
@@ -465,47 +444,25 @@ async def handleFeedbackRetry(message, context: ContextTypes.DEFAULT_TYPE) -> bo
             )
         return True
 
-    # 成功但生成为空：不写回空 reply（保留旧回复供发送/再试），恢复卡片并提示
-    if not newItem["reply"].strip():
-        emptyText, emptyMarkup = renderReviewCard(
-            originalMsg, currentReply, chatIDRetry,
-            suffix="\n\n⚠️ 重新生成是空的喵，再试一次吧",
-            displayBlocks=reviewData.get("displayBlocks"),
-        )
-        await context.bot.edit_message_text(
-            chat_id=senderID,
-            message_id=replyToID,
-            text=emptyText,
-            reply_markup=emptyMarkup,
-            parse_mode="HTML",
-        )
-        await message.delete()
-        await logSystemEvent(
-            "LLM 补充反馈重试生成为空",
-            f"chatID={chatIDRetry}, feedback={feedback[:_LOG_LEN]}",
-            LogLevel.WARNING,
-        )
-        return True
-
-    textFb, markupFb = renderReviewCard(
-        originalMsg, newItem["reply"], chatIDRetry,
+    # 分叉完成：新发言走自己的新审核卡，原卡保持可批准 / 取消并标注去向
+    forkText, forkMarkup = renderReviewCard(
+        originalMsg, currentReply, chatIDRetry,
+        suffix=f"\n\n↪ 已分叉重试：{escapeHtml(formatForkOutcome(outcome))}",
         displayBlocks=reviewData.get("displayBlocks"),
     )
     await context.bot.edit_message_text(
         chat_id=senderID,
         message_id=replyToID,
-        text=textFb,
-        reply_markup=markupFb,
+        text=forkText,
+        reply_markup=forkMarkup,
         parse_mode="HTML",
     )
-    context.bot_data[reviewKey]["reply"] = newItem["reply"]
-    context.bot_data[reviewKey]["memoryQuery"] = newItem.get("memoryQuery")
     await message.delete()
 
     await logAction(
         "System",
         "LLM Telegram 审核：补充反馈重试",
-        f"反馈：{feedback[:_LOG_LEN]}",
+        f"反馈：{feedback[:_LOG_LEN]}，{formatForkOutcome(outcome)}",
         LogLevel.INFO,
         LogChildType.WITH_ONE_CHILD,
     )

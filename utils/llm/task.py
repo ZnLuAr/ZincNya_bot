@@ -1,24 +1,45 @@
 """
 utils/llm/task.py
 
-任务入口：把一个请求交给操作循环跑完。首次生成与审核重试共用。
+任务入口：把一个请求交给操作循环跑完。首次生成与审核分叉重试共用。
 
-    - runRequest：运行一个任务，发言和记忆操作怎么送出由调用方给的能力决定
-    - collectOutput：发言和记忆操作只收集、不送出的封装，供审核重试使用
+    - runRequest：运行一个任务（可带 ForkStart 从既有上下文分叉），发言和记忆
+      操作怎么送出由调用方给的能力决定
+    - collectOutput：发言和记忆操作只收集、不送出的封装，供评估脚本使用
 """
 
 import asyncio
+import math
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
+
+from config import (
+    LLM_COMPACT_DEFAULT_CAPACITY_CHARS,
+    LLM_COMPACT_KEEP_TAIL_RATIO,
+    LLM_COMPACT_TRIGGER_RATIO,
+)
 
 from utils.core.logger import logSystemEvent, LogLevel
 from utils.llm.capability import makeCollectingMemoryCapability, makeCollectingMessageCapability
-from utils.llm.client import prepareModelInput, requestModelOutput
-from utils.llm.context.journal import ContextJournal, buildHistoryBlock, getContextStore
+from utils.llm.client import ModelInput, appendToUserContent, prepareModelInput, requestModelOutput
+from utils.llm.config import getContextInputCapacityChars
+from utils.llm.context.basis import registerTaskBasis
+from utils.llm.context.journal import (
+    ContextJournal,
+    buildHistoryBlock,
+    getContextStore,
+    renderHistoryRecord,
+)
 from utils.llm.context.runtime import executionSlot, registerTask, unregisterTask
 from utils.llm.models import CollectedOutput, TaskRequest
 from utils.llm.operation import (
     Capability,
+    CompactionResult,
+    Operation,
+    OperationRecord,
+    OperationResult,
+    OperationStatus,
     TaskInfo,
     TaskOutcome,
     TaskStatus,
@@ -29,12 +50,132 @@ from utils.llm.operation import (
 
 
 
+@dataclass(frozen=True, kw_only=True)
+class ForkStart:
+    """分叉重试的启动参数：以目标操作为分叉点创建新任务。"""
+
+    parentContextID: str
+    modelInput: ModelInput    # 产生目标操作那次实际使用的输入，重试直接复用，不重新准备
+    inheritedRecords: tuple[OperationRecord, ...] = ()    # 目标操作之前已完成的记录（不含目标本身），
+                                                          # 重试任务把它们当作已有进度持续渲染给模型
+    retryNote: str = ""    # 重试意图说明，追加在复用输入的 user 内容尾部
+    sourceTaskID: str = ""    # 来源任务（审核卡来源行与日志用）
+    sourceOperationIndex: int = 0   # 来源操作的索引
+
+
+
+
+# 压缩摘要的 system 指令：产出不进操作解析，只作为后续调用的前情材料
+_COMPACT_SYSTEM_MESSAGES = [
+    "你是一个工作上下文压缩器。下面是同一个任务里已经执行过的操作记录前段，"
+    "把它压缩成一份摘要，供该任务后续的模型调用当作前情参考。",
+    "摘要必须保留：用户请求与约束、已执行的操作与关键结果、未完成的工作、"
+    "需要记住的注意事项；区分每个操作的执行状态（已完成 / 已送审 / 失败 / 结果不确定）。",
+    "直接输出摘要正文，不要开头客套，不要输出操作格式。",
+]
+
+
+def _userContentTextLength(userContent: str | list) -> int:
+    """估算 user 内容的文本长度；图片的 base64 载荷不计——压缩操作记录省不出图片的量。"""
+    if isinstance(userContent, str):
+        return len(userContent)
+    return sum(
+        len(item["text"]) for item in userContent
+        if isinstance(item, dict) and item.get("type") == "text"
+    )
+
+
+def _makeCompactor(store, contextID: str, taskID: str, modelInput: ModelInput):
+    """
+    构造任务的工作上下文压缩器。
+
+    阈值以字符估算（无 token 用量）：system 消息 + 操作说明 + user 文本 +
+    操作记录渲染合计达到容量的一定比例即压缩（图片载荷不占文本容量，不计）。
+    压缩后模型输入里的操作记录换成「摘要 + 保留尾部」，持久层同步删前段、
+    插摘要行；一个任务只尝试压缩一次——摘要没产出（无前段可压 / 调用失败 /
+    空返回）之后不再尝试，输入仍超交由供应商报错。
+    """
+    capacity = getContextInputCapacityChars() or LLM_COMPACT_DEFAULT_CAPACITY_CHARS
+    threshold = capacity * LLM_COMPACT_TRIGGER_RATIO
+    baseLen = (
+        sum(len(message) for message in modelInput.systemMessages)
+        + _userContentTextLength(modelInput.userContent)
+    )
+    exhausted = False
+
+    def shouldCompact(instructionsText: str, appendixText: str) -> bool:
+        if exhausted:
+            return False
+        return baseLen + len(instructionsText) + len(appendixText) >= threshold
+
+    async def compact(
+        operation: Operation, records: tuple[OperationRecord, ...],
+    ) -> "CompactionResult":
+        nonlocal exhausted
+        exhausted = True
+
+        def keepCount(total: int) -> int:
+            return max(1, math.ceil(total * LLM_COMPACT_KEEP_TAIL_RATIO))
+
+        keepRender = keepCount(len(records))
+        if keepRender >= len(records):
+            return CompactionResult(summary=None, kept=records)
+
+        # 持久层按同一比例圈定保留尾部；前段渲染成摘要材料（历史渲染器，含跨任务行）
+        rows = await store.readRecords(contextID)
+        splitRows = len(rows) - keepCount(len(rows))
+        if splitRows <= 0:
+            return CompactionResult(summary=None, kept=records)
+        material = "\n".join(renderHistoryRecord(row) for row in rows[:splitRows])
+
+        summaryInput = ModelInput(
+            systemMessages=_COMPACT_SYSTEM_MESSAGES,
+            userContent=material,
+            model=modelInput.model,
+            maxTokens=modelInput.maxTokens,
+            temperature=modelInput.temperature,
+        )
+        try:
+            summaryText = (await requestModelOutput(summaryInput, instructions=[])).strip()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            await logSystemEvent(
+                "LLM 工作上下文压缩摘要失败",
+                f"task={taskID}, context={contextID}, {type(e).__name__}", LogLevel.WARNING, exception=e,
+            )
+            return CompactionResult(summary=None, kept=records)
+        if not summaryText:
+            await logSystemEvent(
+                "LLM 工作上下文压缩摘要为空", f"task={taskID}, context={contextID}", LogLevel.WARNING,
+            )
+            return CompactionResult(summary=None, kept=records)
+
+        # 持久化失败（存储故障）向循环传播，按任务失败处理；成功即落一条
+        # 真实操作行（operation 携带循环占好的序号），返回记录与普通操作同构
+        await store.compactContext(
+            contextID, taskID, operation.index, rows[splitRows]["position"], summaryText,
+        )
+        return CompactionResult(
+            summary=OperationRecord(
+                operation=operation,
+                result=OperationResult(status=OperationStatus.DONE, modelText=summaryText),
+            ),
+            kept=tuple(records[len(records) - keepRender:]),
+        )
+
+    return SimpleNamespace(shouldCompact=shouldCompact, compact=compact)
+
+
+
+
 async def runRequest(
     request: TaskRequest,
     *,
     capabilities: list[Capability],
     feedback: str = "",
     taskID: str = "",
+    fork: ForkStart | None = None,
 ) -> TaskOutcome:
     """
     为一个请求运行操作循环。
@@ -42,10 +183,15 @@ async def runRequest(
     参数:
         capabilities: 调用方构造的能力（发言、记忆操作）；init 时登记的外部能力
                       （如 AFC 工具）由这里追加
-        feedback: 本次生成的补充信息，拼入模型输入和记忆查询，原请求保持不变
+        feedback: 本次生成的补充信息，交给输入准备层拼入模型输入和记忆查询，
+                  原请求保持不变（fork 模式忽略——分叉复用输入快照不重新准备，
+                  补充说明由调用方拼进 ForkStart.retryNote）
         taskID: 本次执行使用的任务 ID，留空则生成。它是执行的属性而不是请求的
                 属性——状态卡要在任务开始前投递，入口预生成后传入；审核重试
                 复用原 request 时不传，自动拿到新 ID，不会撞持久化主键
+        fork: 分叉重试参数。上下文由 forkContext 从父上下文复制（不切换聊天的
+                当前上下文），模型输入复用 ForkStart.modelInput，目标操作之前
+                的记录交给操作循环当作已有进度持续渲染
 
     每个请求建立工作上下文并保存执行前后的操作与结束状态；includeContext=True
     时共享聊天的当前上下文，同上下文的任务串行执行，前序任务的操作记录注入
@@ -53,15 +199,6 @@ async def runRequest(
     TaskOutcome（status=FAILED，error 为原异常）。
     取消会等候数据库收尾再传播，返回结果携带 taskID 与 contextID。
     """
-    feedback = feedback.strip()
-
-    userMessage = request.userMessage
-    memoryQuery = request.memoryQuery
-    if feedback:
-        userMessage = f"{userMessage}\n\n[背景信息补充：{feedback}]"
-        if memoryQuery is not None:
-            memoryQuery = replace(memoryQuery, feedbackText=feedback)
-
     # 身份来自入口校验过的请求，能力只认这里的 chatID / userID
     task = TaskInfo(
         taskID=taskID or str(uuid.uuid4()),
@@ -69,14 +206,25 @@ async def runRequest(
         userID=request.userID,
         triggerMessageID=request.triggerMessageID,
         includeContext=request.includeContext,
+        sourceTaskID=fork.sourceTaskID if fork is not None else "",
+        sourceOperationIndex=fork.sourceOperationIndex if fork is not None else 0,
     )
 
+    # 创建上下文，及其之前的验证工作。
     contextID = ""
     try:
         store = getContextStore()
         await store.initialize()
         await store.checkWritable()
-        contextID = await store.createContext(task.chatID, shared=request.includeContext)
+
+        if fork is None:
+            contextID = await store.createContext(task.chatID, shared=request.includeContext)
+        else:
+            # 分叉点在复制事务内按操作身份（来源任务 + 序号）解析
+            # 这样，解析与复制之间没有窗口，压缩重排不会复制出错误前缀
+            contextID = await store.forkContext(
+                fork.parentContextID, fork.sourceTaskID, fork.sourceOperationIndex,
+            )
     except Exception as e:
         await logSystemEvent(
             "LLM 工作上下文创建失败", f"task={task.taskID}, error={type(e).__name__}", LogLevel.ERROR,
@@ -86,9 +234,13 @@ async def runRequest(
             taskID=task.taskID, contextID=contextID,
         )
 
-    # 执行权：同一共享上下文一次只跑一个任务；排队期间被停止的请求在此作废
-    # 独立上下文一次性使用，不建门（否则每个请求都会留下永久门条目）
-    async with executionSlot(contextID, gated=request.includeContext) as valid:
+    # 上下文创建成功后回填 TaskInfo，能力层组装审核项定位时读取
+    task = replace(task, contextID=contextID)
+
+    # 执行权：同一共享上下文一次只跑一个任务；排队期间被停止的请求在此作废。
+    # 独立上下文一次性使用，不建门（否则每个请求都会留下永久门条目）；
+    # 分叉得到的子上下文同样一次性，不参与共享串行
+    async with executionSlot(contextID, gated=request.includeContext and fork is None) as valid:
         if not valid:
             await logSystemEvent(
                 "LLM 任务排队被作废",
@@ -112,28 +264,44 @@ async def runRequest(
             )
 
         registerTask(task, chatID=task.chatID, contextID=contextID, preview=request.displayOriginalMsg)
+        forkDetail = (
+            f", from={task.sourceTaskID} #{task.sourceOperationIndex}" if task.sourceTaskID else ""
+        )
         await logSystemEvent(
             "LLM 任务开始",
             f"task={task.taskID}, chat={task.chatID}, context={contextID}, "
-            f"{'共享' if request.includeContext else '独立'}上下文",
+            f"{'共享' if request.includeContext else '独立'}上下文{forkDetail}",
             LogLevel.INFO,
         )
         try:
             modelCalls = 0
+            # 这个列表与任务循环共用：循环每完成一个操作就追加一条，审核分叉
+            # 重试在任务运行中取它，取到的就是当时已发生的全部操作
+            liveRecords: list[OperationRecord] = []
             try:
-                historyBlock = await buildHistoryBlock(store, contextID)
-                extraBlocks = list(request.extraBlocks)
-                if historyBlock is not None:
-                    extraBlocks.append(historyBlock)
-                modelInput = await prepareModelInput(
-                    userMessage,
-                    request.chatID,
-                    includeContext=request.includeContext,
-                    userID=request.userID,
-                    images=request.images or None,
-                    memoryQuery=memoryQuery,
-                    extraBlocks=extraBlocks,
-                )
+                if fork is None:
+                    historyBlock = await buildHistoryBlock(store, contextID)
+                    extraBlocks = list(request.extraBlocks)
+                    if historyBlock is not None:
+                        extraBlocks.append(historyBlock)
+                    modelInput = await prepareModelInput(
+                        request.userMessage,
+                        request.chatID,
+                        includeContext=request.includeContext,
+                        userID=request.userID,
+                        images=request.images or None,
+                        memoryQuery=request.memoryQuery,
+                        extraBlocks=extraBlocks,
+                        feedback=feedback,
+                    )
+                else:
+                    # 分叉直接复用产生目标操作那次的输入：检索记忆、图片描述等
+                    # 材料不重新生成；重试意图追加在 user 内容尾部，每次调用可见
+                    modelInput = replace(
+                        fork.modelInput,
+                        userContent=appendToUserContent(fork.modelInput.userContent, fork.retryNote),
+                    )
+                registerTaskBasis(task.taskID, contextID, modelInput, liveRecords)
             except asyncio.CancelledError:
                 await _finishInterrupted(store, task.taskID, modelCalls)
                 raise
@@ -144,6 +312,8 @@ async def runRequest(
                     error=e,
                 )
             else:
+                compactor = _makeCompactor(store, contextID, task.taskID, modelInput)
+
                 async def _callModel(*, instructions: list[str], appendix: str) -> str:
                     nonlocal modelCalls
                     modelCalls += 1
@@ -155,6 +325,9 @@ async def runRequest(
                         capabilities=[*capabilities, *listCapabilities()],
                         callModel=_callModel,
                         journal=ContextJournal(store, contextID, task.taskID),
+                        inheritedRecords=fork.inheritedRecords if fork is not None else (),
+                        recordsOut=liveRecords,
+                        compactor=compactor,
                     )
                 except asyncio.CancelledError:
                     await _finishInterrupted(store, task.taskID, modelCalls)
@@ -239,7 +412,7 @@ async def collectOutput(
     logLabel: str = "collect",
 ) -> CollectedOutput:
     """
-    运行一个任务，但发言和记忆操作只收集、不送出；审核重试用它拿到新的回复。
+    运行一个任务，但发言和记忆操作只收集、不送出；评估脚本用它拿到回复。
 
     多条发言用空行合并成一条回复。工具调用等外部能力照常执行。
     准备输入或请求模型失败时抛出原异常；任务以其他方式非正常结束时（达到调用

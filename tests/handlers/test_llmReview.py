@@ -1,18 +1,19 @@
 """
 tests/handlers/test_llmReview.py
 
-handleFeedbackRetry / handleReviewCallback 的重试测试：
+handleReviewCallback / handleFeedbackRetry 的分叉重试测试：
 
-    - :fb 成功但生成为空 → 恢复旧 reply 的卡片 + ⚠️ 后缀、bot_data 的 reply 不被
-      空串覆盖、:fb 消息删除、记 WARNING 日志
-    - retry 按钮成功但生成为空 → 同款断言（卡片恢复 + 不写回）
-    - 重试 / :fb 经真实的 reviewRetry / reviewRetryWithFeedback 复用审核项保存的
-      原始请求，新产生的记忆操作逐个交给这张卡的审核人，且不走自动批准
-    - off 模式送审（deliverMessage 发卡）存下的审核项带着原始请求，之后的重试用的就是它
+    - retry 按钮把审核项整条交给 reviewRetry 分叉：autoMode 读当前配置、
+      opsList 是点击的审核人本人、startCards / finishCards 包装状态卡投递
+    - 分叉回执标注新任务短码与状态；原卡按钮保留，仍可批准或取消
+    - ValueError（依据失效、反馈超长等可纠正错误）→ 原卡带 ⚠️ 恢复、不记
+      ERROR；其余异常 → 带 ❌ 恢复并记 ERROR；:fb 失败时消息保留，修正后
+      可直接再发
+    - off 模式送审（deliverMessage 发卡）存下的审核项带原始请求，之后的
+      分叉重试用的就是它
 
-背景：思考模型经中转可能思考吃光 max_tokens 预算，响应无 text block → 空串
-（provider 层已加截断提额重试兜底；此处覆盖的是「重试也救不回、生成结果为空」
-的最后一道展示层兜底）。原同名测试文件在 00a4ddb 重构时删除，本文件为恢复性重建。
+背景：重试不再在原任务上重跑，而是以被点击的待审操作为分叉点创建新任务；
+新发言走自己的新审核卡，原卡只标注去向。
 
 构造要点（与 handlers/llmReview.py 的门禁对应）：
     - hasPermission patch 到 handlers.llmReview.hasPermission 返回 True
@@ -30,10 +31,12 @@ from handlers.llmReview import (
     handleReviewCallback,
 )
 from utils.llm.capability.message import deliverMessage
-from utils.llm.memory.action import MemoryAction, MemoryActionContext
+from utils.llm.memory.action import MemoryActionContext
 from utils.llm.memory.types import MemoryQuery, MemoryTurn
-from utils.llm.models import CollectedOutput, MessageInput, MessageOrigin, TaskRequest
-from utils.llm.operation.types import OperationStatus
+from utils.llm.models import MessageInput, MessageOrigin, TaskRequest
+from utils.llm.operation.types import OperationStatus, TaskOutcome, TaskStatus
+
+
 
 
 _OPS_ID = "123456789"
@@ -42,6 +45,12 @@ _REVIEW_MSG_ID = 500
 _TRIGGER_USER_ID = 42
 
 
+
+
+# ===========================================================================
+# 审核条目与 Telegram 消息的构造
+# ===========================================================================
+
 def _seedReviewEntry(
     bot_data: dict,
     *,
@@ -49,9 +58,10 @@ def _seedReviewEntry(
     originalMsg: str = "原文",
     memoryQuery=None,
     request=None,
+    forkOf=None,
     autoMode: str = "off",
 ):
-    """预置一条回复审核条目 + 反向索引（与 putReplyReview 同构）"""
+    """预置一条回复审核条目 + 反向索引（与 makeReplyReviewItem 同构）"""
     key = f"llm_review_{_CHAT_ID}_{_REVIEW_MSG_ID}"
     bot_data[key] = {
         "reply": reply,
@@ -65,6 +75,7 @@ def _seedReviewEntry(
         "displayBlocks": None,
         "memoryQuery": memoryQuery,
         "request": request,
+        "forkOf": forkOf,
         "createdAt": 9999999999.0,   # 远期时间戳，防 TTL 清理误删
     }
     bot_data[f"llm_editidx_{_REVIEW_MSG_ID}"] = key
@@ -86,31 +97,9 @@ def _makeRequest(*, includeContext: bool = True) -> TaskRequest:
     )
 
 
-@contextmanager
-def _realRetryChain(generated: CollectedOutput):
-    """
-    重试走真实的 reviewRetry / reviewRetryWithFeedback 与 Telegram 记忆分发闭包；
-    只替换模型生成、记忆操作的最终提交和日志。
-    """
-    with (
-        patch("handlers.llmReview.hasPermission", return_value=True),
-        patch("utils.llm.review.actions.collectOutput", new_callable=AsyncMock, return_value=generated) as mockGenerate,
-        patch("handlers.llmReview.submitMemoryAction", new_callable=AsyncMock) as mockSubmit,
-        patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
-        patch("handlers.llmReview.logSystemEvent", new_callable=AsyncMock),
-        patch("handlers.llmReview.logAction", new_callable=AsyncMock),
-    ):
-        yield mockGenerate, mockSubmit
-
-
-@contextmanager
-def _quietDelivery():
-    """deliverMessage 走真实的发卡与存审核项，只隔离它的日志。"""
-    with (
-        patch("utils.llm.capability.message.logAction", new_callable=AsyncMock),
-        patch("utils.llm.capability.message.logSystemEvent", new_callable=AsyncMock),
-    ):
-        yield
+def _forkOutcome() -> TaskOutcome:
+    """分叉重试替身的返回值（任务已完成）；回执短码由 taskID 前 8 位派生。"""
+    return TaskOutcome(status=TaskStatus.COMPLETED, taskID="3e9c46f2-8a17-45d2-b6e9-0c1f2a3b4c5d")
 
 
 def _makeFbMessage(text: str = ":fb 收敛一点"):
@@ -170,227 +159,182 @@ def _makeMemoryReviewQuery(action: str):
 
 
 
-class TestFeedbackRetryEmptyGeneration:
+# ===========================================================================
+# 外围依赖的 patch 环境
+# ===========================================================================
 
-    async def test_empty_reply_restores_card_keeps_bot_data(self, mockContext):
-        """:fb 成功但生成为空 → 恢复旧卡片 + ⚠️ 后缀、bot_data reply 不变、删 :fb 消息、记 WARNING"""
-        key = _seedReviewEntry(mockContext.bot_data, reply="旧回复")
-        message = _makeFbMessage()
-
-        retryItem = {"reply": "   "}
-
-        with patch("handlers.llmReview.hasPermission", return_value=True), \
-             patch("handlers.llmReview.reviewRetryWithFeedback", new_callable=AsyncMock, return_value=retryItem), \
-             patch("handlers.llmReview.logSystemEvent", new_callable=AsyncMock) as mockSysLog, \
-             patch("handlers.llmReview.logAction", new_callable=AsyncMock):
-            handled = await handleFeedbackRetry(message, mockContext)
-
-        assert handled is True
-        # 卡片编辑两次：中间态（正在生成）+ 兜底恢复（旧 reply + ⚠️ 提示）
-        assert mockContext.bot.edit_message_text.await_count == 2
-        editKwargs = mockContext.bot.edit_message_text.await_args.kwargs
-        assert "旧回复" in editKwargs["text"]
-        assert "重新生成是空的喵" in editKwargs["text"]
-        assert editKwargs["reply_markup"] is not None   # 恢复了按钮
-        # bot_data 的 reply 不被空串覆盖
-        assert mockContext.bot_data[key]["reply"] == "旧回复"
-        # :fb 消息已删除（标签已消费）
-        message.delete.assert_awaited_once()
-        # 记 WARNING 日志
-        assert mockSysLog.await_count == 1
-        assert "生成为空" in mockSysLog.await_args.args[0]
-
-    async def test_nonempty_reply_updates_normally(self, mockContext):
-        """对照组：生成非空 → 正常写回新 reply（不触发兜底）"""
-        oldQuery = MemoryQuery(turns=(MemoryTurn(currentText="旧问题"),))
-        newQuery = MemoryQuery(
-            turns=oldQuery.turns,
-            feedbackText="收敛一点",
-        )
-        key = _seedReviewEntry(
-            mockContext.bot_data,
-            reply="旧回复",
-            memoryQuery=oldQuery,
-        )
-        message = _makeFbMessage()
-
-        retryItem = {
-            "reply": "新回复喵",
-            "memoryQuery": newQuery,
-        }
-
-        with patch("handlers.llmReview.hasPermission", return_value=True), \
-             patch("handlers.llmReview.reviewRetryWithFeedback", new_callable=AsyncMock, return_value=retryItem), \
-             patch("handlers.llmReview.logSystemEvent", new_callable=AsyncMock) as mockSysLog, \
-             patch("handlers.llmReview.logAction", new_callable=AsyncMock):
-            handled = await handleFeedbackRetry(message, mockContext)
-
-        assert handled is True
-        assert mockContext.bot_data[key]["reply"] == "新回复喵"
-        assert mockContext.bot_data[key]["memoryQuery"] is newQuery
-        message.delete.assert_awaited_once()
-        mockSysLog.assert_not_awaited()
+@contextmanager
+def _mockRetry(outcome: TaskOutcome | None = None, error: Exception | None = None, autoMode: str = "off"):
+    """分叉重试替身：reviewRetry 按 outcome / error 返回或抛错，权限与日志静音。"""
+    retry = AsyncMock(return_value=outcome)
+    if error is not None:
+        retry.side_effect = error
+    with (
+        patch("handlers.llmReview.hasPermission", return_value=True),
+        patch("handlers.llmReview.getAutoMode", return_value=autoMode),
+        patch("handlers.llmReview.reviewRetry", new=retry),
+        patch("handlers.llmReview.logAction", new_callable=AsyncMock) as actionLog,
+        patch("handlers.llmReview.logSystemEvent", new_callable=AsyncMock) as sysLog,
+    ):
+        yield SimpleNamespace(retry=retry, actionLog=actionLog, sysLog=sysLog)
 
 
-class TestReviewCallbackRetryEmptyGeneration:
-
-    async def test_empty_reply_restores_card_keeps_bot_data(self, mockContext, mockUpdate):
-        """retry 按钮成功但生成为空 → 恢复旧卡片 + ⚠️ 后缀、bot_data reply 不变"""
-        key = _seedReviewEntry(mockContext.bot_data, reply="旧回复")
-        query = _makeRetryQuery("retry")
-        mockUpdate.callback_query = query
-
-        retryItem = {"reply": ""}
-
-        with patch("handlers.llmReview.hasPermission", return_value=True), \
-             patch("handlers.llmReview.reviewRetry", new_callable=AsyncMock, return_value=retryItem), \
-             patch("handlers.llmReview.logSystemEvent", new_callable=AsyncMock) as mockSysLog, \
-             patch("handlers.llmReview.logAction", new_callable=AsyncMock):
-            await handleReviewCallback(mockUpdate, mockContext)
-
-        # 卡片经 safeEditMessage（message.edit_text）恢复：旧 reply + ⚠️ 提示
-        # （text 为位置参数，其余为 kwargs）
-        editCall = query.message.edit_text.await_args
-        assert "旧回复" in editCall.args[0]
-        assert "重新生成是空的喵" in editCall.args[0]
-        assert editCall.kwargs.get("reply_markup") is not None
-        # bot_data 的 reply 不被空串覆盖
-        assert mockContext.bot_data[key]["reply"] == "旧回复"
-        assert mockSysLog.await_count == 1
-
-    async def test_nonempty_reply_updates_normally(self, mockContext, mockUpdate):
-        """对照组：生成非空 → 正常写回新 reply"""
-        oldQuery = MemoryQuery(turns=(MemoryTurn(currentText="问题"),))
-        key = _seedReviewEntry(
-            mockContext.bot_data,
-            reply="旧回复",
-            memoryQuery=oldQuery,
-        )
-        query = _makeRetryQuery("retry")
-        mockUpdate.callback_query = query
-
-        retryItem = {
-            "reply": "新回复喵",
-            "memoryQuery": oldQuery,
-        }
-
-        with patch("handlers.llmReview.hasPermission", return_value=True), \
-             patch("handlers.llmReview.reviewRetry", new_callable=AsyncMock, return_value=retryItem), \
-             patch("handlers.llmReview.logSystemEvent", new_callable=AsyncMock) as mockSysLog, \
-             patch("handlers.llmReview.logAction", new_callable=AsyncMock):
-            await handleReviewCallback(mockUpdate, mockContext)
-
-        assert mockContext.bot_data[key]["reply"] == "新回复喵"
-        assert mockContext.bot_data[key]["memoryQuery"] is oldQuery
-        mockSysLog.assert_not_awaited()
+@contextmanager
+def _quietDelivery():
+    """deliverMessage 走真实的发卡与存审核项，只隔离它的日志。"""
+    with (
+        patch("utils.llm.capability.message.logAction", new_callable=AsyncMock),
+        patch("utils.llm.capability.message.logSystemEvent", new_callable=AsyncMock),
+    ):
+        yield
 
 
-class TestRetryThroughReviewChain:
-    """重试按钮与 :fb 不替换 reviewRetry / reviewRetryWithFeedback，检查它们收到和传出的内容。"""
 
-    async def test_retry_button_reuses_request_and_dispatches_memory_to_reviewer(self, mockContext, mockUpdate):
+
+# ===========================================================================
+# retry 按钮 / :fb 的分叉重试
+# ===========================================================================
+
+class TestReviewRetryFork:
+
+    async def test_retry_button_calls_fork_with_current_settings(self, mockContext, mockUpdate):
+        """审核项整条交给 reviewRetry：模式读当前配置，审核人是点击的 ops 本人。"""
         request = _makeRequest()
-        key = _seedReviewEntry(mockContext.bot_data, request=request, autoMode="off")
-        query = _makeRetryQuery("retry")
-        mockUpdate.callback_query = query
-        actions = [
-            MemoryAction(action="add", scopeType="global", scopeID="global", content="喜欢乌龙茶"),
-            MemoryAction(action="add", scopeType="global", scopeID="global", content="不喝咖啡"),
-        ]
-        generated = CollectedOutput(reply="新回复喵", memoryActions=actions)
-
-        with _realRetryChain(generated) as (mockGenerate, mockSubmit):
-            await handleReviewCallback(mockUpdate, mockContext)
-
-        mockGenerate.assert_awaited_once_with(request, feedback="", logLabel="retry")
-        # 记忆操作逐个提交，每次只带一个 action，顺序与生成结果一致
-        assert [call.args for call in mockSubmit.await_args_list] == [(action,) for action in actions]
-        for call in mockSubmit.await_args_list:
-            assert call.kwargs["bot"] is mockContext.bot
-            assert call.kwargs["botData"] is mockContext.bot_data
-            assert call.kwargs["autoMode"] == "off"
-            assert call.kwargs["opsList"] == [_OPS_ID]
-            assert call.kwargs["chatID"] == str(_CHAT_ID)
-            assert call.kwargs["userID"] == _TRIGGER_USER_ID
-            assert call.kwargs["originalMsg"] == "原文"
-            assert call.kwargs["respectAutoApprove"] is False
-        assert mockContext.bot_data[key]["reply"] == "新回复喵"
-        assert mockContext.bot_data[key]["memoryQuery"] == request.memoryQuery
-        assert mockContext.bot_data[key]["request"] is request
-        assert "新回复喵" in query.message.edit_text.await_args.args[0]
-
-    async def test_feedback_retry_passes_feedback_without_changing_request(self, mockContext):
-        request = _makeRequest()
-        key = _seedReviewEntry(mockContext.bot_data, request=request, autoMode="console")
-        message = _makeFbMessage(":fb 收敛一点")
-        action = MemoryAction(action="add", scopeType="global", scopeID="global", content="喜欢乌龙茶")
-        generated = CollectedOutput(reply="收敛后的回复", memoryActions=[action])
-
-        with _realRetryChain(generated) as (mockGenerate, mockSubmit):
-            handled = await handleFeedbackRetry(message, mockContext)
-
-        assert handled is True
-        mockGenerate.assert_awaited_once_with(request, feedback="收敛一点", logLabel="feedback retry")
-        mockSubmit.assert_awaited_once()
-        assert mockSubmit.await_args.args == (action,)
-        assert mockSubmit.await_args.kwargs["autoMode"] == "console"
-        assert mockSubmit.await_args.kwargs["opsList"] == [_OPS_ID]
-        assert mockSubmit.await_args.kwargs["respectAutoApprove"] is False
-        assert mockContext.bot_data[key]["reply"] == "收敛后的回复"
-        assert mockContext.bot_data[key]["request"] is request
-        assert mockContext.bot_data[key]["memoryQuery"] == request.memoryQuery
-        message.delete.assert_awaited_once()
-
-    async def test_retry_without_context_does_not_dispatch_memory(self, mockContext, mockUpdate):
-        request = _makeRequest(includeContext=False)
-        key = _seedReviewEntry(mockContext.bot_data, request=request)
+        key = _seedReviewEntry(mockContext.bot_data, request=request, forkOf={
+            "taskID": "parent-task", "contextID": "ctx-1", "operationIndex": 2, "modelCall": 1,
+        })
         mockUpdate.callback_query = _makeRetryQuery("retry")
-        generated = CollectedOutput(reply="新回复喵", memoryActions=[])
 
-        with _realRetryChain(generated) as (_, mockSubmit):
+        with _mockRetry(outcome=_forkOutcome()) as env:
             await handleReviewCallback(mockUpdate, mockContext)
 
-        mockSubmit.assert_not_awaited()
-        assert mockContext.bot_data[key]["reply"] == "新回复喵"
+        call = env.retry.await_args
+        assert call.args[0] is mockContext.bot_data[key]   # 审核项本体（含 request / forkOf）
+        kwargs = call.kwargs
+        assert kwargs["bot"] is mockContext.bot
+        assert kwargs["botData"] is mockContext.bot_data
+        assert kwargs["autoMode"] == "off"                 # 读入口的 getAutoMode()，非卡片存档
+        assert kwargs["opsList"] == [_OPS_ID]              # 发起重试的审核人本人
+        assert kwargs["logLabel"] == "retry"
+        assert callable(kwargs["startCards"])              # 状态卡投递 / 收尾回调
+        assert callable(kwargs["finishCards"])
 
-    async def test_retry_without_saved_request_restores_card(self, mockContext, mockUpdate):
-        """审核项没有保存原始请求时不调用模型，卡片带着旧回复和按钮恢复。"""
-        key = _seedReviewEntry(mockContext.bot_data, reply="旧回复", request=None)
+    async def test_retry_button_marks_card_with_fork_outcome_and_keeps_buttons(self, mockContext, mockUpdate):
+        """分叉回执带短码与状态；原卡按钮保留（仍可批准 / 取消），审核项不删。"""
+        key = _seedReviewEntry(mockContext.bot_data, request=_makeRequest())
         query = _makeRetryQuery("retry")
         mockUpdate.callback_query = query
 
-        with _realRetryChain(CollectedOutput(reply="不应出现")) as (mockGenerate, mockSubmit):
+        with _mockRetry(outcome=_forkOutcome()):
             await handleReviewCallback(mockUpdate, mockContext)
 
-        mockGenerate.assert_not_awaited()
-        mockSubmit.assert_not_awaited()
-        editCall = query.message.edit_text.await_args
-        assert "旧回复" in editCall.args[0]
-        assert "无法重试" in editCall.args[0]
-        assert editCall.kwargs.get("reply_markup") is not None
-        assert mockContext.bot_data[key]["reply"] == "旧回复"
+        edits = query.message.edit_text.await_args_list
+        assert len(edits) == 2                             # 中间态 + 分叉回执
+        assert "正在分叉重试" in edits[0].args[0]
+        shortID = _forkOutcome().taskID[:8]                # 回执短码按同一规则派生
+        assert f"已分叉重试：新任务 {shortID}（已完成）" in edits[1].args[0]
+        assert edits[1].kwargs.get("reply_markup") is not None
+        assert key in mockContext.bot_data                 # 原审核项保留，未批准未取消
 
-    async def test_feedback_generation_error_restores_card_and_keeps_tag_message(self, mockContext):
-        """生成抛出非 ValueError 时卡片恢复并标注失败；:fb 消息留着，审核人可以直接再发一次。"""
-        key = _seedReviewEntry(mockContext.bot_data, reply="旧回复", request=_makeRequest())
-        message = _makeFbMessage()
 
-        with _realRetryChain(CollectedOutput(reply="不应出现")) as (mockGenerate, mockSubmit):
-            mockGenerate.side_effect = RuntimeError("模型请求失败")
+class TestFeedbackRetryFork:
+
+    async def test_feedback_retry_passes_feedback_and_cleans_tag_message(self, mockContext):
+        """:fb 的补充反馈透传给 reviewRetry；成功后 :fb 消息删除、原卡标注分叉去向。"""
+        _seedReviewEntry(mockContext.bot_data, request=_makeRequest())
+        message = _makeFbMessage(":fb 收敛一点")
+
+        with _mockRetry(outcome=_forkOutcome()) as env:
             handled = await handleFeedbackRetry(message, mockContext)
 
         assert handled is True
-        mockSubmit.assert_not_awaited()
+        kwargs = env.retry.await_args.kwargs
+        assert kwargs["feedback"] == "收敛一点"
+        assert kwargs["logLabel"] == "feedback retry"
+        edits = mockContext.bot.edit_message_text.await_args_list
+        shortID = _forkOutcome().taskID[:8]
+        assert f"已分叉重试：新任务 {shortID}（已完成）" in edits[-1].kwargs["text"]
+        message.delete.assert_awaited_once()
+
+
+
+
+# ===========================================================================
+# 重试失败的卡片恢复
+# ===========================================================================
+
+class TestRetryRecovery:
+
+    async def test_retry_value_error_restores_card_without_error_log(self, mockContext, mockUpdate):
+        """依据失效等可纠正错误（ValueError）：原卡带 ⚠️ 恢复，不记 ERROR 日志。"""
+        _seedReviewEntry(mockContext.bot_data, reply="旧回复", request=_makeRequest())
+        query = _makeRetryQuery("retry")
+        mockUpdate.callback_query = query
+
+        with _mockRetry(error=ValueError("重试依据已失效（可能已过期或重启过），无法分叉")) as env:
+            await handleReviewCallback(mockUpdate, mockContext)
+
+        editCall = query.message.edit_text.await_args
+        assert "旧回复" in editCall.args[0]
+        assert "⚠️ 重试依据已失效" in editCall.args[0]
+        assert editCall.kwargs.get("reply_markup") is not None
+        env.sysLog.assert_not_awaited()
+
+    async def test_retry_unexpected_error_restores_card_and_logs(self, mockContext, mockUpdate):
+        """模型 / 存储层异常：原卡带 ❌ 恢复并记 ERROR 日志，按钮保留。"""
+        key = _seedReviewEntry(mockContext.bot_data, reply="旧回复", request=_makeRequest())
+        query = _makeRetryQuery("retry")
+        mockUpdate.callback_query = query
+
+        with _mockRetry(error=RuntimeError("模型请求失败")) as env:
+            await handleReviewCallback(mockUpdate, mockContext)
+
+        editCall = query.message.edit_text.await_args
+        assert "旧回复" in editCall.args[0]
+        assert "❌ 重试失败喵：模型请求失败" in editCall.args[0]
+        assert editCall.kwargs.get("reply_markup") is not None
+        assert env.sysLog.await_count == 1
+        assert "审核重试失败" in env.sysLog.await_args.args[0]
+        assert key in mockContext.bot_data
+
+    async def test_feedback_value_error_keeps_tag_message(self, mockContext):
+        """:fb 反馈超长等 ValueError：卡片带 ⚠️ 恢复、:fb 消息保留（改短后可直接再发）。"""
+        _seedReviewEntry(mockContext.bot_data, reply="旧回复", request=_makeRequest())
+        message = _makeFbMessage(":fb " + "长" * 100)
+
+        with _mockRetry(error=ValueError("补充反馈过长，请精简后重试")):
+            handled = await handleFeedbackRetry(message, mockContext)
+
+        assert handled is True
         editKwargs = mockContext.bot.edit_message_text.await_args.kwargs
         assert "旧回复" in editKwargs["text"]
-        assert "生成失败喵" in editKwargs["text"]
+        assert "⚠️ 补充反馈过长" in editKwargs["text"]
         assert editKwargs["reply_markup"] is not None
-        assert mockContext.bot_data[key]["reply"] == "旧回复"
+        message.delete.assert_not_awaited()
+
+    async def test_feedback_unexpected_error_restores_and_logs(self, mockContext):
+        """:fb 遇非 ValueError 异常：卡片带 ❌ 恢复、记 ERROR，:fb 消息保留。"""
+        _seedReviewEntry(mockContext.bot_data, reply="旧回复", request=_makeRequest())
+        message = _makeFbMessage(":fb 收敛一点")
+
+        with _mockRetry(error=RuntimeError("模型请求失败")) as env:
+            handled = await handleFeedbackRetry(message, mockContext)
+
+        assert handled is True
+        editKwargs = mockContext.bot.edit_message_text.await_args.kwargs
+        assert "❌ 生成失败喵：模型请求失败" in editKwargs["text"]
+        assert editKwargs["reply_markup"] is not None
+        assert env.sysLog.await_count == 1
         message.delete.assert_not_awaited()
 
 
+
+
+# ===========================================================================
+# off 模式送审存下的审核项（分叉重试的数据源）
+# ===========================================================================
+
 class TestInitialReviewMemoryQuery:
-    """off 模式送审：审核项由 deliverMessage 真实发卡时写进 bot_data。"""
 
     async def test_send_review_message_saves_memory_query(self):
         memoryQuery = MemoryQuery(
@@ -412,15 +356,16 @@ class TestInitialReviewMemoryQuery:
         key = "llm_review_456_321"
         assert result.status == OperationStatus.SUBMITTED
         assert bot.send_message.await_args.kwargs["chat_id"] == 123
-        # memoryQuery 取自 request.memoryQuery，每次读取都是新对象，按值比较
-        assert botData[key]["memoryQuery"] == memoryQuery
+        # 快照不再冗余拷贝 memoryQuery / autoMode：memoryQuery 经 request 原对象
+        # 可取（request.memoryQuery 每次读取都是新对象，按值比较）
         assert botData[key]["request"] is request
+        assert request.memoryQuery == memoryQuery
+        assert botData[key]["forkOf"] is None                # 非分叉任务首发生成的审核项
         assert botData[key]["reply"] == "回复"
-        assert botData[key]["autoMode"] == "off"
         assert botData["llm_editidx_321"] == key
 
-    async def test_retry_button_reuses_request_saved_by_review_card(self, mockContext, mockUpdate):
-        """发卡时存下的审核项不经改动交给重试按钮：重新生成用的是同一个原始请求。"""
+    async def test_retry_button_reuses_entry_saved_by_review_card(self, mockContext, mockUpdate):
+        """发卡时存下的审核项整条交给分叉重试：原始请求与 forkOf 都在其中。"""
         request = _makeRequest()
         mockContext.bot.send_message.return_value = SimpleNamespace(message_id=_REVIEW_MSG_ID)
 
@@ -431,18 +376,21 @@ class TestInitialReviewMemoryQuery:
             )
 
         key = f"llm_review_{_CHAT_ID}_{_REVIEW_MSG_ID}"
-        assert mockContext.bot_data[key]["request"] is request
-        query = _makeRetryQuery("retry")
-        mockUpdate.callback_query = query
+        entry = mockContext.bot_data[key]
+        assert entry["request"] is request
+        mockUpdate.callback_query = _makeRetryQuery("retry")
 
-        with _realRetryChain(CollectedOutput(reply="新回复喵", memoryActions=[])) as (mockGenerate, _):
+        with _mockRetry(outcome=_forkOutcome()) as env:
             await handleReviewCallback(mockUpdate, mockContext)
 
-        mockGenerate.assert_awaited_once_with(request, feedback="", logLabel="retry")
-        assert mockContext.bot_data[key]["reply"] == "新回复喵"
-        assert mockContext.bot_data[key]["request"] is request
-        assert "新回复喵" in query.message.edit_text.await_args.args[0]
+        assert env.retry.await_args.args[0] is entry
 
+
+
+
+# ===========================================================================
+# 记忆审核（与本文件的重试路径无关，回归保护）
+# ===========================================================================
 
 class TestMemoryReviewConflict:
 

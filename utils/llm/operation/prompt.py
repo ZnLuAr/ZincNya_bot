@@ -13,7 +13,7 @@ from config import LLM_BATCH_MAX_OPERATIONS
 
 from utils.llm.promptSafety import neutralizePromptDelimiters
 
-from .types import OperationRecord, OperationStatus
+from .types import COMPACT_OPERATION_NAME, OperationRecord, OperationStatus
 
 
 
@@ -92,11 +92,21 @@ def renderAppendix(records: list[OperationRecord], rejectReason: str = "") -> st
     return "\n\n".join(parts)
 
 
+def renderSummaryBlock(text: str) -> str:
+    """把压缩摘要正文渲染成缩进块；任务内操作记录与工作上下文历史块共用同格式。"""
+    normalized = neutralizePromptDelimiters((text or "").strip())
+    return "[前情摘要]\n    " + normalized.replace("\n", "\n    ")
+
+
 
 
 def _renderRecord(record: OperationRecord) -> list[str]:
     operation = record.operation
     result = record.result
+
+    # 压缩操作记录：整块呈现摘要正文，不加操作序号与状态行
+    if operation.name == COMPACT_OPERATION_NAME:
+        return [renderSummaryBlock(result.modelText)]
 
     argsText = json.dumps(operation.args, ensure_ascii=False)
     if len(argsText) > _LOG_ARGS_MAX_CHARS:

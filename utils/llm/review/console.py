@@ -1,14 +1,11 @@
 """
 utils/llm/review/console.py
 
-控制台 / chatScreen 一侧的审核：审核项的展示文字与可用操作提示，以及重试产生的
-记忆操作入队。Telegram 一侧的展示见 cards.py。
+控制台 / chatScreen 一侧的审核：审核项的展示文字与可用操作提示。
+Telegram 一侧的展示见 cards.py。
 """
 
-from utils.core.logger import logSystemEvent, LogLevel
-from utils.llm.memory.action import buildMemoryActionReviewPayload
-
-from .items import addMemoryReviewItem, extractMemoryActionFields
+from .items import extractMemoryActionFields
 
 
 _DISPLAY_LIMIT = 200  # 展示用文本截断长度（memory 内容 / reply）
@@ -86,34 +83,3 @@ def getReviewItemActions(item: dict) -> str:
 
     # kind == "reply"
     return "[A]ccept / [E]dit / [R]etry / [F]eedback / [C]ancel"
-
-
-
-
-# ---------------------------------------------------------------------------
-# 重试产生的记忆操作
-# ---------------------------------------------------------------------------
-
-async def dispatchMemoryActionsToConsole(actions, *, chatID, originalMsg, opsID, userID, logLabel):
-    """
-    actions.py 里 memoryDispatcher 的默认实现：构造审核快照后加入 console 队列。
-
-    重试产生的记忆操作不读 memoryAutoApprove，始终进入审核——ops 要看过新回复才能定夺。
-    首次生成走 capability/memory.py 的 submitMemoryAction，那里才读 memoryAutoApprove。
-    logLabel 仅用于汇总日志。
-    """
-    for act in actions:
-        actDict = await buildMemoryActionReviewPayload(act)
-        addMemoryReviewItem(
-            action=actDict,
-            chatID=chatID,
-            originalMsg=originalMsg,
-            opsID=opsID,
-            userID=userID,
-        )
-    if actions:
-        await logSystemEvent(
-            f"LLM {logLabel} 生成记忆操作",
-            f"{len(actions)} 个操作已加入 console 审核队列",
-            LogLevel.INFO,
-        )
