@@ -24,7 +24,7 @@ from config import Permission, TG_MESSAGE_MAX_LEN
 from utils.core.errorDecorators import handleTelegramErrors
 from utils.llm.config import getAutoMode
 from utils.llm.memory.action import MemoryAction, MemoryActionContext, executeAction
-from utils.llm.review.actions import refreshMemoryReviewItem, reviewRetry
+from utils.llm.review.actions import refreshMemoryReviewItem, reviewRetry, settleTriggerReaction
 from utils.llm.review.cards import (
     formatForkOutcome,
     formatReviewText,
@@ -186,6 +186,7 @@ async def handleReviewCallback(update: Update, context: ContextTypes.DEFAULT_TYP
         deleteReviewEntry(context.bot_data, key)
         await logAction("System", f"LLM 生成内容审核通过：{chatID}", f"原文：{reviewData['originalMsg']}", LogLevel.INFO, LogChildType.WITH_CHILD)
         await logAction("System", "", f"生成的消息：{reviewData['reply']}", LogLevel.INFO, LogChildType.LAST_CHILD)
+        await settleTriggerReaction(reviewData, context.bot)
 
     elif action == "retry":
         # 中间态：禁用按钮，提示正在分叉重试（与 :fb 路径同款交互——生成期间不可重复点击）
@@ -242,6 +243,7 @@ async def handleReviewCallback(update: Update, context: ContextTypes.DEFAULT_TYP
         await safeEditMessage(query.message, "[已取消]", parse_mode="HTML")
         deleteReviewEntry(context.bot_data, key)
         await logAction("System", f"LLM 生成内容审核取消：{chatID}", f"原文：{reviewData['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD)
+        await settleTriggerReaction(reviewData, context.bot)
 
 
 

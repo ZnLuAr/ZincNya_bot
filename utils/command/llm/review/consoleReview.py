@@ -151,7 +151,7 @@ async def handleConsoleReview(bot):
             queue.put_nowait(item)
 
     elif choice in ("c", "cancel"):
-        await reviewCancel(item)
+        await reviewCancel(bot, item)
 
     else:
         print(f"[审核] 无效选项：{choice!r}\n")

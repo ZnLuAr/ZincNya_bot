@@ -24,7 +24,9 @@ import pytest
 from config import LLM_REVIEW_FEEDBACK_MAX_LENGTH
 
 from utils.llm import task as taskModule
+from utils.llm.capability.reaction import REACTION_CAPABILITY_NAME
 from utils.llm.client import ModelInput
+from utils.llm.context import basis as basisModule
 from utils.llm.context.basis import registerTaskBasis
 from utils.llm.memory.action import MemoryAction, MemoryActionContext
 from utils.llm.memory.types import MemoryTurn
@@ -44,6 +46,7 @@ from utils.llm.review.actions import (
     reviewEditSubmit,
     reviewRetry,
     reviewSend,
+    settleTriggerReaction,
 )
 
 
@@ -407,7 +410,7 @@ class TestReviewSend:
     """reviewSend：回复审核项发到目标聊天，记忆审核项按快照执行"""
 
     async def test_reply_item_is_sent_as_reply_to_trigger_message(self):
-        bot = object()
+        bot = AsyncMock()
         item = {"kind": "reply", "chatID": "123", "messageID": 9, "originalMsg": "原文", "reply": "回复"}
 
         with (
@@ -420,6 +423,8 @@ class TestReviewSend:
         mockSend.assert_awaited_once_with(bot=bot, chatID="123", reply="回复", replyToMessageID=9)
         mockLog.assert_awaited_once()
         assert mockLog.await_args.args[1] == "LLM 审核：发送"
+        # 发送后收尾触发消息的 reaction：没有登记过的 reaction 就清掉送审标记
+        bot.set_message_reaction.assert_awaited_once_with(chat_id="123", message_id=9, reaction=[])
 
     async def test_reply_item_without_trigger_message_is_sent_plain(self):
         """审核项没有 messageID（如控制台主动发起）：不引用任何消息；缺 kind 视为回复审核"""
@@ -465,7 +470,7 @@ class TestReviewCancel:
 
     async def test_reply_item_logs_original_message(self):
         with patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog:
-            await reviewCancel({"kind": "reply", "originalMsg": "原文", "reply": "回复"})
+            await reviewCancel(MagicMock(), {"kind": "reply", "originalMsg": "原文", "reply": "回复"})
 
         mockLog.assert_awaited_once()
         assert mockLog.await_args.args[1] == "LLM 审核：取消"
@@ -473,11 +478,130 @@ class TestReviewCancel:
 
     async def test_memory_item_logs_action_and_scope_without_content(self):
         with patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog:
-            await reviewCancel(_memoryItem(content="不该进日志的正文"))
+            await reviewCancel(MagicMock(), _memoryItem(content="不该进日志的正文"))
 
         mockLog.assert_awaited_once()
         assert mockLog.await_args.args[1] == "LLM 审核：记忆操作取消"
         assert mockLog.await_args.args[2] == "update | scope=user:42"
+
+
+
+class TestSettleTriggerReaction:
+    """审核终结时收尾触发消息的 reaction：恢复最后一条已完成的，没有就清标记"""
+
+    _TASK_ID = "settle-task"
+
+    @pytest.fixture(autouse=True)
+    def _isolatedBasisRegistry(self, monkeypatch):
+        """每个用例独享空的 basis 登记表：注册留下的残留不跨用例泄漏。"""
+        monkeypatch.setattr(basisModule, "_taskBases", {})
+
+    def _item(self, **fields) -> dict:
+        """带分叉登记定位与触发消息坐标的回复审核项。"""
+        item = {
+            "kind": "reply", "chatID": "123", "messageID": 9,
+            "originalMsg": "原文", "reply": "回复",
+            "forkOf": {
+                "taskID": self._TASK_ID, "contextID": "ctx",
+                "operationIndex": 2, "modelCall": 1,
+            },
+        }
+        item.update(fields)
+        return item
+
+    def _register(self, *records) -> None:
+        registerTaskBasis(
+            self._TASK_ID, "ctx",
+            ModelInput(
+                systemMessages=[], userContent="原始问题",
+                model="test-model", maxTokens=8, temperature=0.0,
+            ),
+            list(records),
+        )
+
+    def _reactionRecord(self, emoji: str, status: OperationStatus) -> OperationRecord:
+        return OperationRecord(
+            operation=Operation(
+                index=3, name=REACTION_CAPABILITY_NAME, modelCall=1,
+                args={"emoji": emoji},
+            ),
+            result=OperationResult(status=status, modelText="已加上"),
+        )
+
+    def _settledEmoji(self, bot) -> list:
+        reaction = bot.set_message_reaction.await_args.kwargs["reaction"]
+        return [entry.emoji for entry in reaction]
+
+    async def test_send_restores_last_done_reaction(self):
+        """批准发送后恢复模型最后一次加上的 reaction；多条已完成的取最后一条。"""
+        self._register(
+            self._reactionRecord("❤", OperationStatus.DONE),
+            self._reactionRecord("👍", OperationStatus.DONE),
+        )
+        bot = AsyncMock()
+
+        with (
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock),
+            patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
+        ):
+            sent = await reviewSend(bot, self._item())
+
+        assert sent is True
+        assert self._settledEmoji(bot) == ["👍"]
+
+    async def test_cancel_restores_done_reaction(self):
+        """取消同样终结审核：已完成的 reaction 照常恢复。"""
+        self._register(self._reactionRecord("❤", OperationStatus.DONE))
+        bot = AsyncMock()
+
+        await reviewCancel(bot, self._item())
+
+        assert self._settledEmoji(bot) == ["❤"]
+
+    async def test_clears_marker_without_done_reaction(self):
+        """未完成（结果不确定 / 失败）的 reaction 不恢复，只清送审标记。"""
+        self._register(
+            self._reactionRecord("❤", OperationStatus.UNCERTAIN),
+            self._reactionRecord("👍", OperationStatus.FAILED),
+        )
+        bot = AsyncMock()
+
+        await settleTriggerReaction(self._item(), bot)
+
+        assert self._settledEmoji(bot) == []
+
+    async def test_clears_marker_when_basis_expired(self):
+        """登记已失效（TTL 过期 / 被淘汰）：降级为只清标记，并记 WARNING。"""
+        bot = AsyncMock()
+
+        with patch("utils.llm.review.actions.logSystemEvent", new_callable=AsyncMock) as mockLog:
+            await settleTriggerReaction(self._item(), bot)
+
+        assert self._settledEmoji(bot) == []
+        mockLog.assert_awaited_once()
+
+    async def test_clears_marker_for_item_without_fork_of(self):
+        """旧审核项没有分叉定位：不查登记，直接清标记。"""
+        bot = AsyncMock()
+
+        await settleTriggerReaction(self._item(forkOf=None), bot)
+
+        assert self._settledEmoji(bot) == []
+
+    async def test_send_survives_settle_failure(self):
+        """收尾失败不影响审核动作本身：发送仍算成功。"""
+        self._register(self._reactionRecord("❤", OperationStatus.DONE))
+        bot = AsyncMock()
+        bot.set_message_reaction.side_effect = RuntimeError("boom")
+
+        with (
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock),
+            patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
+            patch("utils.llm.review.actions.logSystemEvent", new_callable=AsyncMock),
+        ):
+            sent = await reviewSend(bot, self._item())
+
+        assert sent is True
 
 
 

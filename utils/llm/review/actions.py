@@ -2,6 +2,7 @@
 utils/llm/review/actions.py
 
 审核动作：批准（发送回复或执行记忆操作）、重试、补充反馈重试、取消、编辑。
+回复审核终结时收尾触发消息的 reaction（送审标记让位，见 settleTriggerReaction）。
 
 console 与 chatScreen 两端直接使用；Telegram 按钮的重试也走这里，批准 / 取消
 在 handlers/llmReview.py 里连同卡片回显一起处理。
@@ -16,10 +17,13 @@ import json
 import uuid
 from typing import Awaitable, Callable
 
+from telegram import ReactionTypeEmoji
+
 from config import LLM_REVIEW_FEEDBACK_MAX_LENGTH
 
-from utils.core.logger import logAction, LogLevel, LogChildType
+from utils.core.logger import logAction, logSystemEvent, LogLevel, LogChildType
 from utils.llm.capability import makeDeliveryCapabilities
+from utils.llm.capability.reaction import REACTION_CAPABILITY_NAME, toAllowedEmoji
 from utils.llm.context.basis import takeTaskBasis
 from utils.llm.context.journal import getContextStore
 from utils.llm.memory.action import (
@@ -28,7 +32,7 @@ from utils.llm.memory.action import (
     buildMemoryActionReviewPayload,
     executeAction,
 )
-from utils.llm.operation import TaskOutcome
+from utils.llm.operation import OperationStatus, TaskOutcome
 from utils.llm.promptSafety import neutralizePromptDelimiters
 from utils.llm.task import ForkStart, runRequest
 from utils.telegramHelpers import sendLLMReply
@@ -233,6 +237,55 @@ def _updateReviewItemText(item: dict, editedText: str) -> dict:
     return {**item, "reply": editedText}
 
 
+async def settleTriggerReaction(item: dict, bot) -> None:
+    """
+    回复审核终结时收尾触发消息的 reaction。
+
+    送审时挂上的 👀 标记随审核结束让位：任务操作记录里有已完成的 reaction
+    就恢复它（同一条消息只保留最后一次的回应），没有就清空标记。事实取自
+    basis 登记的操作记录（与审核项同寿命），不依赖操作的执行顺序；登记已
+    失效或旧审核项缺 forkOf 时降级为只清标记。收尾失败只记日志，不影响
+    审核动作本身。
+    """
+    messageID = item.get("messageID") or item.get("triggerMsgID")
+    chatID = item.get("chatID")
+    if messageID is None or chatID is None:
+        return
+
+    emoji = None
+    forkOf = item.get("forkOf")
+    if forkOf:
+        basis = takeTaskBasis(forkOf["taskID"])
+        if basis is None:
+            await logSystemEvent(
+                "LLM 审核收尾找不到任务登记，只清除送审标记",
+                f"task={forkOf['taskID']}, chat={chatID}", LogLevel.WARNING,
+            )
+        else:
+            emoji = next(
+                (
+                    toAllowedEmoji(record.operation.args.get("emoji", ""))
+                    for record in reversed(basis.records)
+                    if record.operation.name == REACTION_CAPABILITY_NAME
+                    and record.result.status == OperationStatus.DONE
+                ),
+                None,
+            )
+
+    try:
+        await bot.set_message_reaction(
+            chat_id=chatID,
+            message_id=messageID,
+            reaction=[ReactionTypeEmoji(emoji=emoji)] if emoji else [],
+        )
+    except Exception as e:
+        await logSystemEvent(
+            "LLM 审核收尾 reaction 失败",
+            f"chat={chatID}, emoji={emoji or '（清除）'} | {type(e).__name__}: {e}",
+            LogLevel.WARNING,
+        )
+
+
 async def reviewSend(bot, item: dict) -> bool:
     """
     发送审核项的 reply 至目标聊天，或执行记忆操作。
@@ -264,14 +317,16 @@ async def reviewSend(bot, item: dict) -> bool:
         "System", "LLM 审核：发送",
         f"原文：{item['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
+    await settleTriggerReaction(item, bot)
     return True
 
 
-async def reviewCancel(item: dict) -> None:
+async def reviewCancel(bot, item: dict) -> None:
     """
     取消审核项，记录日志。
 
     参数:
+        bot: Telegram Bot 实例，用于收尾触发消息的 reaction
         item: 审核项
     """
     kind = item.get("kind", "reply")
@@ -289,6 +344,7 @@ async def reviewCancel(item: dict) -> None:
         "System", "LLM 审核：取消",
         f"原文：{item['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
+    await settleTriggerReaction(item, bot)
 
 
 async def reviewEditSubmit(item: dict, editedText: str) -> dict:

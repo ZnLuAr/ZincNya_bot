@@ -35,10 +35,10 @@ _ALLOWED_EMOJIS = {
 
 _DESCRIPTION = (
     "【reaction】给对方刚发来的这条消息加一个 emoji 回应。\n"
-    '  {"op": "reaction", "emoji": "👀"}\n'
+    '  {"op": "reaction", "emoji": "❤"}\n'
     "  - 只能回应触发本次任务的那条消息；同一条消息上只保留你最后一次的回应。\n"
-    "  - 适合表个态就够、不需要说话的时候；可以只回应不发言，也可以两样都做。\n"
-    f"  - 可用的 emoji：{' '.join(_ALLOWED_EMOJIS.values())}"
+    "  - 适合进行一次小小的表态的时候；可以只回应不发言，也可以两样都做。\n"
+    f" - 可用的 emoji：{' '.join(_ALLOWED_EMOJIS.values())}"
 )
 
 # Telegram 明确拒绝了请求：reaction 确定没有加上
@@ -61,13 +61,13 @@ def makeReactionCapability(request: TaskRequest, *, bot) -> Capability:
         emoji = args.get("emoji")
         if not isinstance(emoji, str):
             return "emoji 必须是字符串"
-        if _toAllowedEmoji(emoji) is None:
+        if toAllowedEmoji(emoji) is None:
             return "emoji 不在可用列表里，请从 reaction 说明列出的 emoji 中选一个"
         return None
 
     async def _handle(operation: Operation, task: TaskInfo) -> OperationResult:
         return await sendReaction(
-            _toAllowedEmoji(operation.args["emoji"]), request=request, bot=bot,
+            toAllowedEmoji(operation.args["emoji"]), request=request, bot=bot,
         )
 
     return Capability(
@@ -78,7 +78,7 @@ def makeReactionCapability(request: TaskRequest, *, bot) -> Capability:
     )
 
 
-def _toAllowedEmoji(emoji: str) -> str | None:
+def toAllowedEmoji(emoji: str) -> str | None:
     """把模型给的 emoji 换成 Telegram 可用列表里的写法；不在列表里返回 None。"""
     return _ALLOWED_EMOJIS.get(emoji.strip().replace(_VARIATION_SELECTOR, ""))
 

@@ -109,7 +109,7 @@ async def handleChatScreenReviewCommand(command: str, bot, ui) -> dict | None:
         return {"_mode": "retry_feedback", "item": item}
 
     elif command == ":rc":
-        await reviewCancel(item)
+        await reviewCancel(bot, item)
 
     return None
 

@@ -408,14 +408,14 @@ _pendingTasks: dict[str, asyncio.Task]
 | `autoMode` | 行为 |
 |------------|------|
 | `on` | 调用 `sendLLMReply` 直接发送，内部会自动把 Markdown 转成 Telegram 能识别的 HTML 格式 |
-| `off` | 不会直接下发用户，而向每个有 `Permission.LLM` 的管理员发 Telegram 审核消息（`_sendReviewCard`，审核项同时存进 `bot_data`）；同时给触发的那条消息挂上👀 reaction |
+| `off` | 不会直接下发用户，而向每个有 `Permission.LLM` 的管理员发 Telegram 审核消息（`_sendReviewCard`，审核项同时存进 `bot_data`）；同时给触发的那条消息挂上👀 reaction，审核结束后由收尾逻辑撤下（见下文 reaction 段） |
 | `console` | 入队 `addReviewItem(...)`（`review/items.py` 的队列 item 契约），不往 Telegram 发审核卡片，转存入控制台的审核队列，适合管理员常驻终端离线复核内容 |
 
 有个兜底的细节：三种模式都要求至少有一位带 `Permission.LLM` 的管理员。一位都没有时，`_runLLMPipeline` 在调用模型之前就会在聊天窗口提示管理员配置有缺位，然后结束这次任务，免得用户发完的消息彻底石沉大海……
 
 每条发言送出之后，实际结果会交还给模型：`on` 模式发送成功记为已完成，`off` / `console` 记为已送审（批准前不会到达对方）。送出时被 Telegram 明确拒绝（`BadRequest` / `Forbidden`）记为失败，其他网络错误记为结果不确定。只有 `on` 模式下的连接类错误会等 2 秒重发一次——超时不重发，因为请求可能已经到达 Telegram；审核卡也不重发，因为可能已经有管理员收到。
 
-模型还可以输出 `reaction` 操作，给触发的那条消息加一个 emoji（`utils/llm/capability/reaction.py` 的 `sendReaction`）。它不走上面的三态：三种模式下都直接生效，加上之后记进聊天历史。目标固定是触发的那条消息，emoji 只能从 Telegram 允许 bot 使用的那一组里选。`set_message_reaction` 每次都会替换 bot 在这条消息上原有的 reaction，所以 `off` / `console` 模式下它和送审的👀谁后加就留谁。
+模型还可以输出 `reaction` 操作，给触发的那条消息加一个 emoji（`utils/llm/capability/reaction.py` 的 `sendReaction`）。它不走上面的三态：三种模式下都直接生效，加上之后记进聊天历史。目标固定是触发的那条消息，emoji 只能从 Telegram 允许 bot 使用的那一组里选。`set_message_reaction` 每次都会替换 bot 在这条消息上原有的 reaction，所以 `off` / `console` 模式下模型的 reaction 会先上墙、随后被送审的👀盖掉；审核终结（发送或取消）时 `settleTriggerReaction`（`utils/llm/review/actions.py`）收尾这条消息的 reaction：从 basis 登记的任务操作记录里找最后一条已完成的 reaction 恢复它，没有就清掉👀。事实取自操作记录而非运行时状态，不依赖模型先做什么后做什么；登记已失效（过期或被淘汰）时降级为只清标记并记 WARNING。
 
 ### Markdown → HTML 转换
 
