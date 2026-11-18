@@ -1,16 +1,23 @@
 """
 tests/utils/afc/tools/test_web.py
 
-测试网页读取工具 utils/afc/tools/web
+测试网页工具 utils/afc/tools/web（读取与搜索）
 """
 
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from curl_cffi.requests.errors import RequestsError
 
 from utils.afc.errors import ToolError
-from utils.afc.tools.web import readURL, _formatResult
-from utils.afc.tools.web.config import WEB_FETCH_MAX_CHARS, WEB_FETCH_BLOCKED_HOSTS
+from utils.afc.tools.web import readURL, searchWeb, _formatResult
+from utils.afc.tools.web.config import (
+    WEB_FETCH_MAX_CHARS,
+    WEB_FETCH_BLOCKED_HOSTS,
+    WEB_SEARCH_MAX_RESULTS,
+    WEB_SEARCH_QUERY_MAX_CHARS,
+    WEB_SEARCH_SNIPPET_MAX_CHARS,
+)
 from utils.afc.tools.web.fetcher import (
     _isSafeIPAddress,
     _validateURL,
@@ -20,6 +27,7 @@ from utils.afc.tools.web.fetcher import (
     _normalizeText,
     _extractHTML,
 )
+from utils.afc.tools.web.searcher import searchWebPages, _parseResults, _unwrapDdgHref
 
 
 # ============================================================================
@@ -438,3 +446,242 @@ def test_format_result_falls_back_to_requested_url():
     result = _okResult()
     result["finalUrl"] = None
     assert _formatResult(result).startswith("地址：https://example.com/a\n")
+
+
+
+# ============================================================================
+# 搜索 — 链接解包（_unwrapDdgHref）
+# ============================================================================
+
+def test_unwrap_decodes_uddg():
+    """uddg 包装链接解出真实地址；parse_qs 已解码一次，参数原样保留"""
+    href = "//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%2B2&rut=xyz"
+
+    assert _unwrapDdgHref(href) == "https://example.com/a?b=1+2"
+
+
+def test_unwrap_keeps_direct_link():
+    """广告位等直接给的真实链接（协议相对或绝对）原样交回"""
+    assert _unwrapDdgHref("//example.com/page") == "https://example.com/page"
+    assert _unwrapDdgHref("https://example.com/page") == "https://example.com/page"
+
+
+def test_unwrap_rejects_bad_input():
+    assert _unwrapDdgHref("") == ""
+    assert _unwrapDdgHref("javascript:alert(1)") == ""
+    assert _unwrapDdgHref("//duckduckgo.com/l/?rut=xyz") == ""
+
+
+
+# ============================================================================
+# 搜索 — 结果页解析（_parseResults）
+# ============================================================================
+
+_RESULT_BLOCK = """
+<div class="result results_links results_links_deep web-result ">
+  <h2 class="result__title">
+    <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.aiohttp.org%2Fen%2Fstable%2Findex.html&amp;rut=abc">{title}</a>
+  </h2>
+  <div class="result__extras">
+    <div class="result__snippet">{snippet}</div>
+  </div>
+</div>
+"""
+
+
+def _resultPage(*blocks) -> str:
+    return f'<html><body><div id="links">{"".join(blocks)}</div></body></html>'
+
+
+def test_parse_results_extracts_entries():
+    html = _resultPage(
+        _RESULT_BLOCK.format(title="标题 一", snippet="摘要 一"),
+        _RESULT_BLOCK.format(title="标题 二", snippet=""),
+    )
+
+    results = _parseResults(html)
+
+    assert len(results) == 2
+    assert results[0] == {
+        "title": "标题 一",
+        "url": "https://docs.aiohttp.org/en/stable/index.html",
+        "snippet": "摘要 一",
+    }
+    assert results[1]["title"] == "标题 二"
+    assert results[1]["snippet"] == ""
+
+
+def test_parse_results_skips_block_without_link():
+    html = _resultPage('<div class="result"><div>没有链接的结果块</div></div>')
+
+    assert _parseResults(html) == []
+
+
+def test_parse_results_truncates_snippet():
+    html = _resultPage(_RESULT_BLOCK.format(title="t", snippet="长" * (WEB_SEARCH_SNIPPET_MAX_CHARS + 10)))
+
+    results = _parseResults(html)
+
+    assert len(results) == 1
+    assert len(results[0]["snippet"]) == WEB_SEARCH_SNIPPET_MAX_CHARS
+
+
+def test_parse_results_handles_empty_or_broken_html():
+    assert _parseResults("") == []
+    assert _parseResults("not html at all") == []
+
+
+
+# ============================================================================
+# 搜索 — searchWebPages
+# ============================================================================
+
+def _patchSearch(status: int = 200, entries: list | None = None, sideEffect=None):
+    """包住请求层与日志：默认返回 200 + 给定结果，或按 sideEffect 抛错。"""
+    request = AsyncMock(side_effect=sideEffect) if sideEffect else AsyncMock(
+        return_value=(status, entries or []),
+    )
+    return (
+        patch("utils.afc.tools.web.searcher._requestSearch", request),
+        patch("utils.afc.tools.web.searcher.logSystemEvent", AsyncMock()),
+    )
+
+
+async def test_search_filters_blocked_hosts_and_caps_results():
+    """黑名单 / 私有地址的结果剔除；条数截到上限"""
+    entries = [
+        {"title": "正常", "url": "https://example.com/a", "snippet": "s"},
+        {"title": "黑名单", "url": "http://localhost/x", "snippet": "s"},
+        {"title": "私有地址", "url": "http://169.254.169.254/latest", "snippet": "s"},
+    ] + [
+        {"title": f"结果 {i}", "url": f"https://example.org/{i}", "snippet": "s"}
+        for i in range(WEB_SEARCH_MAX_RESULTS + 2)
+    ]
+
+    requestMock, logMock = _patchSearch(entries=entries)
+    with requestMock, logMock:
+        result = await searchWebPages("词")
+
+    urls = [entry["url"] for entry in result["results"]]
+    assert result["ok"] is True
+    assert "http://localhost/x" not in urls
+    assert "http://169.254.169.254/latest" not in urls
+    assert len(result["results"]) == WEB_SEARCH_MAX_RESULTS
+
+
+async def test_search_challenge_status_reports_antibot():
+    """HTTP 202 是反爬验证页，与真正的空结果区分开"""
+    requestMock, logMock = _patchSearch(status=202)
+    with requestMock, logMock:
+        result = await searchWebPages("词")
+
+    assert result["ok"] is False
+    assert "反爬" in result["error"]
+
+
+async def test_search_http_error_reported():
+    requestMock, logMock = _patchSearch(status=403)
+    with requestMock, logMock:
+        result = await searchWebPages("词")
+
+    assert result["ok"] is False
+    assert result["error"] == "HTTP 403"
+
+
+async def test_search_empty_results_reported():
+    requestMock, logMock = _patchSearch(entries=[])
+    with requestMock, logMock:
+        result = await searchWebPages("词")
+
+    assert result["ok"] is False
+    assert "没有搜到" in result["error"]
+
+
+async def test_search_retries_then_reports_network_error():
+    """网络错误重试用尽后把原因写进 error，不抛异常"""
+    requestMock, logMock = _patchSearch(sideEffect=RequestsError("boom"))
+    sleepMock = AsyncMock()
+    with requestMock, logMock, patch("utils.afc.tools.web.searcher.asyncio.sleep", sleepMock):
+        result = await searchWebPages("词")
+
+    assert result["ok"] is False
+    assert "搜索请求失败" in result["error"]
+    assert "boom" in result["error"]
+
+
+async def test_search_unsupported_engine_reported():
+    """引擎配置不认识时不发请求，直接报告配置错误"""
+    requestMock, logMock = _patchSearch()
+    with (
+        requestMock as request,
+        logMock,
+        patch("utils.afc.tools.web.searcher.WEB_SEARCH_ENGINE", "bogus"),
+    ):
+        result = await searchWebPages("词")
+
+    assert result["ok"] is False
+    assert "不支持" in result["error"]
+    request.assert_not_awaited()
+
+
+
+# ============================================================================
+# 搜索 — searchWeb（工具入口）
+# ============================================================================
+
+async def test_search_web_formats_results():
+    okResult = {
+        "ok": True, "query": "词", "error": "",
+        "results": [{"title": "标题", "url": "https://example.com/a", "snippet": "摘要"}],
+    }
+    search = AsyncMock(return_value=okResult)
+    with patch("utils.afc.tools.web.searcher.searchWebPages", search):
+        output = await searchWeb("  词  ")
+
+    search.assert_awaited_once_with("词", proxy=None)
+    assert "搜索：词" in output
+    assert "1. 标题" in output
+    assert "https://example.com/a" in output
+    assert "摘要" in output
+
+
+async def test_search_web_passes_configured_proxy():
+    """代理从根 config 读进来传给搜索层"""
+    okResult = {
+        "ok": True, "query": "词", "error": "",
+        "results": [{"title": "t", "url": "https://example.com/a", "snippet": "s"}],
+    }
+    search = AsyncMock(return_value=okResult)
+    with (
+        patch("utils.afc.tools.web.searcher.searchWebPages", search),
+        patch("utils.afc.tools.web.WEB_SEARCH_PROXY", "http://127.0.0.1:7897"),
+    ):
+        await searchWeb("词")
+
+    assert search.await_args.kwargs["proxy"] == "http://127.0.0.1:7897"
+
+
+@pytest.mark.parametrize("query", ["", "   ", None, 123])
+async def test_search_web_empty_raises(query):
+    search = AsyncMock()
+    with patch("utils.afc.tools.web.searcher.searchWebPages", search):
+        with pytest.raises(ToolError):
+            await searchWeb(query)
+
+    search.assert_not_awaited()
+
+
+async def test_search_web_overlong_query_raises():
+    search = AsyncMock()
+    with patch("utils.afc.tools.web.searcher.searchWebPages", search):
+        with pytest.raises(ToolError, match="query 过长"):
+            await searchWeb("词" * (WEB_SEARCH_QUERY_MAX_CHARS + 1))
+
+    search.assert_not_awaited()
+
+
+async def test_search_web_failure_raises():
+    failed = {"ok": False, "query": "词", "results": [], "error": "HTTP 403"}
+    with patch("utils.afc.tools.web.searcher.searchWebPages", AsyncMock(return_value=failed)):
+        with pytest.raises(ToolError, match="搜索失败：HTTP 403"):
+            await searchWeb("词")

@@ -104,7 +104,7 @@ __all__ = ["mytool"]
 
 这是因为 `check` 命令全程只做 AST 静态分析（原因见「安全边界」一节），它要在 `__init__.py` 的语法树里**亲眼看到**一个 `async def`。相比之下，纯 re-export 在 AST 里只是一个 `ImportFrom` 节点而非函数定义——运行时，registry 确实能顺着 import 找到函数，但 check 是看不到的，这个时候就会报「未在顶层定义任何 async 入口函数」。那么，与其让检查器去猜 import 链，不如统一约定：入口显式写在 `__init__.py` 里，对谁都可读。
 
-> 四个内置工具的入口都**定义**在各自 `__init__.py` 顶层，check 都能在语法树里亲眼看到 `async def`：calc / datetime 的函数体只做一行转调（分别转给 `calculator.py` / `core.py`）；web 的 `readURL` 检查完参数就转给 `fetcher.py` 抓取，再把结果排成文字；weather 的壳稍厚一点——编排逻辑（参数校验、缓存、API 调用、错误分支）直接写在 `__init__.py` 里，缓存/HTTP/解析/格式化拆在 `cache.py` / `client.py` / `dateParser.py` / `formatter.py`。
+> 四个内置工具的入口都**定义**在各自 `__init__.py` 顶层，check 都能在语法树里亲眼看到 `async def`：calc / datetime 的函数体只做一行转调（分别转给 `calculator.py` / `core.py`）；web 的 `readURL` / `searchWeb` 检查完参数就转给 `fetcher.py` / `searcher.py`，再把结果排成文字；weather 的壳稍厚一点——编排逻辑（参数校验、缓存、API 调用、错误分支）直接写在 `__init__.py` 里，缓存/HTTP/解析/格式化拆在 `cache.py` / `client.py` / `dateParser.py` / `formatter.py`。
 > 
 > 这样，四者的形态不完全一样，但「入口显式定义在 `__init__.py`」这条 check 真正在意的约定是一致的。
 
@@ -236,7 +236,7 @@ python scripts/afc_tools.py list --full     # 附带文件数
   [+] datetime        日期时间 (v1.0.0) [builtin]
 
 已禁用工具（1 个）：
-  [-] web             网页读取 (v1.0.0) [builtin]
+  [-] web             网页搜索与读取 (v1.0.0) [builtin]
 
 提示：使用 show <tool> 查看详细信息，list --full 查看文件数
 ```
@@ -255,8 +255,8 @@ python scripts/afc_tools.py list --full     # 附带文件数
       文件数：4 个
 
 已禁用工具（1 个）：
-  [-] web             网页读取 (v1.0.0) [builtin]
-      文件数：4 个
+  [-] web             网页搜索与读取 (v1.0.0) [builtin]
+      文件数：5 个
 ```
 
 ### show —— 看一个工具的底细

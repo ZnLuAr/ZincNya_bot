@@ -95,7 +95,7 @@ class TestGetEnabledToolsSchema:
     def test_private_functions_not_registered(self):
         """下划线开头的函数不登记（web/__init__.py 里的 _formatResult）"""
         names = {s["name"] for s in _functionsOf("web")}
-        assert names == {"readURL"}
+        assert names == {"readURL", "searchWeb"}
         assert getToolCallable("web", "_formatResult") is None
 
     def test_get_calc_schema(self):

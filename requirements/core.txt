@@ -11,6 +11,9 @@ python-dotenv==1.0.0
 # 异步 HTTP 请求（书籍搜索 API）
 aiohttp==3.11.11
 
+# 浏览器 TLS 指纹的 HTTP 客户端（网页搜索：DuckDuckGo 按 TLS 指纹反爬，aiohttp 的请求会被直接丢弃）
+curl_cffi==0.17.0
+
 # 富文本终端输出
 rich==13.9.4
 

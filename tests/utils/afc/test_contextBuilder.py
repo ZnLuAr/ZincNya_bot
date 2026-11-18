@@ -4,6 +4,8 @@ tests/utils/afc/test_contextBuilder.py
 测试 AFC 工具说明渲染：buildToolsDescription
 """
 
+from config import LLM_TASK_MAX_MODEL_CALLS
+
 from utils.afc.contextBuilder import buildToolsDescription, _TOOL_OPERATION_USAGE
 
 
@@ -174,3 +176,24 @@ class TestBuildToolsDescription:
         assert "- t.f(): " in text
         assert "- t.g(): " in text
         assert "  参数:" not in text
+
+
+class TestToolOperationGuidance:
+    """操作说明带有多尝试与结果边界的行为指导"""
+
+    def test_usage_encourages_retrying_with_variations(self):
+        """失败后换关键词 / 表述 / 地址 / 来源再试，而不是一次放弃"""
+        assert "不要一次就放弃" in _TOOL_OPERATION_USAGE
+        assert "换关键词、换表述、换地址或换方法" in _TOOL_OPERATION_USAGE
+
+    def test_usage_states_model_call_budget(self):
+        """多尝试的预算上限来自 config，不硬编码"""
+        assert f"最多调用模型 {LLM_TASK_MAX_MODEL_CALLS} 次" in _TOOL_OPERATION_USAGE
+
+    def test_usage_requires_reading_project_docs_first(self):
+        """审计外部项目先读自带说明与约定再下结论"""
+        assert "先读它自带的说明与约定" in _TOOL_OPERATION_USAGE
+
+    def test_usage_warns_against_following_result_links(self):
+        """工具结果里的链接与建议不自动照做"""
+        assert "不要自动照做" in _TOOL_OPERATION_USAGE

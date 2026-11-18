@@ -182,6 +182,8 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", None)
 DOUBAO_API_KEY = os.getenv("DOUBAO_API_KEY", None)
 LLM_OPENAI_BASE_URL = os.getenv("LLM_OPENAI_BASE_URL", None)
 LLM_PROXY = os.getenv("LLM_PROXY", None)                        # HTTP/SOCKS 代理（可选），格式: "http://host:port"
+# 网页搜索（AFC web 工具）出海代理，不配则直连；搜索引擎按 TLS 指纹反爬，代理只解决网络可达
+WEB_SEARCH_PROXY = os.getenv("WEB_SEARCH_PROXY", None)          # HTTP/SOCKS 代理（可选），格式: "http://host:port"
 # LLM 记忆选择器必须单独配置，不继承主生成或研究凭据。
 LLM_MEMORY_SELECTOR_BASE_URL = os.getenv("LLM_MEMORY_SELECTOR_BASE_URL", None)
 LLM_MEMORY_SELECTOR_API_KEY = os.getenv("LLM_MEMORY_SELECTOR_API_KEY", None)

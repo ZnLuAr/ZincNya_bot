@@ -51,14 +51,15 @@
   },
   "web": {
     "id": "web",
-    "name": "网页读取",
+    "name": "网页搜索与读取",
     "version": "1.0.0",
     "author": "ZincPhos",
-    "description": "读取一个公开网页或文本文件的文字内容（带 SSRF 防护与长度上限）",
+    "description": "搜索网页（DuckDuckGo）并读取公开网页或文本文件的文字内容（带 SSRF 防护与长度上限）",
     "files": [
       "utils/afc/tools/web/__init__.py",
       "utils/afc/tools/web/config.py",
       "utils/afc/tools/web/fetcher.py",
+      "utils/afc/tools/web/searcher.py",
       "utils/afc/tools/web/README.md"
     ],
     "testFile": "tests/utils/afc/tools/test_web.py",

@@ -29,8 +29,7 @@ import json
 from config import PROJECT_ROOT
 
 
-# ── 状态文件路径 ──────────────────────────────────
-
+# 状态文件路径
 _AFCTOOLS_CONFIG_PATH = os.path.join(PROJECT_ROOT, "data", "afcTools.json")
 _AFCTOOLS_BUILTIN_PATH = os.path.join(PROJECT_ROOT, "data", "afcToolsBuiltin.json")
 _AFCTOOLS_CUSTOM_PATH = os.path.join(PROJECT_ROOT, "data", "afcToolsCustom.json")
@@ -38,10 +37,9 @@ _AFCTOOLS_CUSTOM_PATH = os.path.join(PROJECT_ROOT, "data", "afcToolsCustom.json"
 _TOOLS_DIR_REL = os.path.join("utils", "afc", "tools")
 
 
-# ── 模块缓存，逐工具查询启用状态时只读一次盘 ──
-
-_afcToolsConfigCache = None  # data/afcTools.json 的内存缓存
-_builtinDefaultsCache = None  # {内置工具名: 没写过开关时是否启用}，取自 afcToolsBuiltin.json
+# 模块缓存，逐工具查询启用状态时只读一次盘
+_afcToolsConfigCache = None     # data/afcTools.json 的内存缓存
+_builtinDefaultsCache = None    # {内置工具名: 没写过开关时是否启用}，取自 afcToolsBuiltin.json
 
 
 
