@@ -51,6 +51,7 @@ async def runTask(
     inheritedRecords: tuple[OperationRecord, ...] = (),
     recordsOut: list[OperationRecord] | None = None,
     compactor: TaskCompactor | None = None,
+    progressCallback: Callable[[int, int], Awaitable[None]] | None = None,
 ) -> TaskOutcome:
     """
     运行一个任务直到结束。
@@ -72,6 +73,9 @@ async def runTask(
                    压缩：模型输入里的操作记录换成「摘要 + 保留尾部」，压缩本身
                    作为一条真实操作记录（name=COMPACT_OPERATION_NAME）计入本任务
                    记录与 recordsOut
+        progressCallback: async (modelCalls, operationCount) -> None，每次模型
+                   调用成功返回后触发（含压缩调用），供运行中状态卡展示任务
+                   余额；回调必须自行兜底，抛出的异常按任务异常终止处理
 
     模型请求抛出的异常不向外抛，记入 TaskOutcome.error；CancelledError 照常传播。
     """
@@ -178,6 +182,10 @@ async def runTask(
         if task.stopEvent.is_set():
             await _logStopped(task, modelCalls, maxModelCalls, "模型返回后")
             return _outcome(TaskStatus.STOPPED, "模型请求返回后收到停止信号")
+
+        # 这是，操作数应该是已落账的记录数（本批的尚未执行），与终态汇总同口径
+        if progressCallback is not None:
+            await progressCallback(modelCalls, len(records))
 
         # ── 整批解析与校验：任何一处不合法，整批零执行 ──
         try:

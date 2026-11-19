@@ -127,6 +127,7 @@ MODULES = {
             "tests/utils/llm/test_promptSafety.py",
             "tests/utils/llm/test_state.py",
             "tests/utils/llm/test_task.py",
+            "tests/utils/llm/test_statusCards.py",
             "tests/utils/llm/conftest.py",
             "tests/utils/llm/context/test_store.py",
             "tests/utils/llm/context/test_journal.py",
@@ -218,6 +219,7 @@ MODULES = {
         "backgroundTasks": [
             "utils.llm.knowledge:reindexOnStartup",
             "utils.llm.memory.runtime:runMemoryIndexWorker",
+            "utils.llm.context.journal:cleanupStaleContexts",
         ],
         "dependencies": [],
         "githubRepo": None,

@@ -1333,3 +1333,39 @@ async def test_compactWithoutSummaryContinuesUnchanged():
     # 第二次调用的 appendix 未被替换：首轮记录仍在
     assert "收到 a" in model.appendices[1]
     assert outcome.modelCalls == 3
+
+
+
+
+async def test_runTaskReportsProgressAfterEachModelCall():
+    """每次模型调用成功返回后触发进度回调；操作数按已落账口径，滞后一批。"""
+    capability = _FakeCapability()
+    model = _FakeModel(_batch(_op(v="a"), end=False), _batch(_op(v="b"), end=False), _EMPTY_END)
+    reports = []
+
+    async def progress(modelCalls, operationCount):
+        reports.append((modelCalls, operationCount))
+
+    outcome = await runTask(
+        task=_task(), capabilities=[capability.build()], callModel=model,
+        progressCallback=progress,
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert reports == [(1, 0), (2, 1), (3, 2)]
+
+
+async def test_runTaskSkipsProgressOnModelFailure(mockLog):
+    """模型请求失败不触发进度回调——失败路径的展示由终态汇总承担。"""
+    model = _FakeModel(TimeoutError("请求超时"))
+    reports = []
+
+    async def progress(modelCalls, operationCount):
+        reports.append((modelCalls, operationCount))
+
+    outcome = await runTask(
+        task=_task(), capabilities=[], callModel=model, progressCallback=progress,
+    )
+
+    assert outcome.status == TaskStatus.FAILED
+    assert reports == []

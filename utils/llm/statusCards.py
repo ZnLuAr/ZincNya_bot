@@ -1,7 +1,8 @@
 """
 utils/llm/statusCards.py
 
-任务状态卡：任务开始前向 ops 投递带停止按钮的卡片，结束后改写为终态。
+任务状态卡：任务开始前向 ops 投递带停止按钮的卡片，运行中改写为任务余额行，
+结束后改写为终态。
 
 首次生成（handlers/llm.py）与审核分叉重试（utils/llm/review/actions.py 经回调）
 共用。只负责卡片的文字与投递，停止信号在 utils/llm/context/runtime.py 的任务
@@ -10,6 +11,8 @@ utils/llm/statusCards.py
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
+
+from config import LLM_TASK_MAX_MODEL_CALLS
 
 from utils.core.logger import LogChildType, logAction, LogLevel
 from utils.llm.models import TaskRequest
@@ -56,9 +59,7 @@ async def sendTaskStatusCards(
         f"<blockquote>{escapeHtml(truncated)}</blockquote>\n\n"
         "⏳ 运行中……"
     )
-    markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton("⏹ 停止任务", callback_data=f"llm:stop:{taskID}"),
-    ]])
+    markup = _stopMarkup(taskID)
     cards = []
     for opsID in opsList:
         try:
@@ -73,6 +74,44 @@ async def sendTaskStatusCards(
                 LogLevel.WARNING, LogChildType.WITH_ONE_CHILD,
             )
     return cards
+
+
+async def updateTaskStatusCards(
+    context: ContextTypes.DEFAULT_TYPE,
+    cards: list[tuple[int, int]],
+    *,
+    taskID: str,
+    chatID,
+    preview: str,
+    modelCalls: int,
+    operationCount: int,
+    maxModelCalls: int = LLM_TASK_MAX_MODEL_CALLS,
+) -> None:
+    """
+    把运行中的状态卡改写为任务余额行（模型调用次数与已落账操作数），停止按钮保留。
+
+    操作数是已持久化的记录数（不含正在执行的一批），与终态卡的操作计数同口径。
+    卡可能已被删除，编辑失败静默——进度行只是辅助展示，终态收尾另有一次改写。
+    """
+    if not cards:
+        return
+    text = (
+        "🟢 LLM 任务运行中\n\n"
+        f"<code>{escapeHtml(taskID[:_STATUS_SHORT_ID_LEN])}</code> · "
+        f"Chat <code>{escapeHtml(str(chatID))}</code>\n\n"
+        f"<blockquote>{escapeHtml(preview)}</blockquote>\n\n"
+        f"⏳ 模型调用 {modelCalls}/{maxModelCalls} · 操作 {operationCount} 个"
+    )
+    markup = _stopMarkup(taskID)
+    for opsID, messageID in cards:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=opsID, message_id=messageID, text=text,
+                parse_mode="HTML", reply_markup=markup,
+            )
+        except Exception:
+            # 进度行只是辅助展示，编辑失败等终态卡兜底
+            pass
 
 
 async def finalizeTaskStatusCards(
@@ -103,3 +142,32 @@ async def finalizeTaskStatusCards(
         except Exception:
             # 终态汇总在任务日志里也有记录，单张卡改写失败不需要报告
             pass
+
+
+
+
+def makeProgressReporter(
+    context: ContextTypes.DEFAULT_TYPE,
+    cards: list[tuple[int, int]],
+    request: TaskRequest,
+    taskID: str,
+):
+    """构造传给任务循环的进度回调（每次模型调用后触发）；没有卡片时返回 None。"""
+    if not cards:
+        return None
+    preview = truncateCardText(request.displayOriginalMsg, STATUS_PREVIEW_LEN)
+
+    async def reportProgress(modelCalls: int, operationCount: int) -> None:
+        await updateTaskStatusCards(
+            context, cards, taskID=taskID, chatID=request.chatID, preview=preview,
+            modelCalls=modelCalls, operationCount=operationCount,
+        )
+
+    return reportProgress
+
+
+def _stopMarkup(taskID: str) -> InlineKeyboardMarkup:
+    """停止按钮键盘（启动卡与运行中卡共用）；callback 携带完整 taskID。"""
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("⏹ 停止任务", callback_data=f"llm:stop:{taskID}"),
+    ]])

@@ -176,6 +176,7 @@ async def runRequest(
     feedback: str = "",
     taskID: str = "",
     fork: ForkStart | None = None,
+    progressCallback=None,
 ) -> TaskOutcome:
     """
     为一个请求运行操作循环。
@@ -192,6 +193,8 @@ async def runRequest(
         fork: 分叉重试参数。上下文由 forkContext 从父上下文复制（不切换聊天的
                 当前上下文），模型输入复用 ForkStart.modelInput，目标操作之前
                 的记录交给操作循环当作已有进度持续渲染
+        progressCallback: 透传给操作循环的进度回调（每次模型调用后触发），
+                状态卡层用它改写运行中的卡片
 
     每个请求建立工作上下文并保存执行前后的操作与结束状态；includeContext=True
     时共享聊天的当前上下文，同上下文的任务串行执行，前序任务的操作记录注入
@@ -329,6 +332,7 @@ async def runRequest(
                         inheritedRecords=fork.inheritedRecords if fork is not None else (),
                         recordsOut=liveRecords,
                         compactor=compactor,
+                        progressCallback=progressCallback,
                     )
                 except asyncio.CancelledError:
                     await _finishInterrupted(store, task.taskID, modelCalls)

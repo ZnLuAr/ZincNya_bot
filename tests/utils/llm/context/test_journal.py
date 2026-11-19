@@ -8,7 +8,12 @@ from cryptography.fernet import Fernet
 from utils.core import crypto
 from utils.core.database import Database
 from utils.llm.config import ContextTier
-from utils.llm.context.journal import ContextJournal, buildHistoryBlock
+from utils.llm.context.journal import (
+    ContextJournal,
+    buildHistoryBlock,
+    cleanupStaleContextsOnce,
+    renderHistoryRecord,
+)
 from utils.llm.context.store import ContextStore
 from utils.llm.operation.types import Operation, OperationRecord, OperationResult, OperationStatus
 
@@ -22,6 +27,7 @@ async def journalEnv(tmp_path, monkeypatch):
     monkeypatch.setattr(crypto, "_fernetCache", Fernet(Fernet.generate_key()))
     monkeypatch.setattr("utils.core.database.getResourceManager", lambda: MagicMock())
     monkeypatch.setattr("utils.llm.context.store.logSystemEvent", AsyncMock())
+    monkeypatch.setattr("utils.llm.context.journal.logSystemEvent", AsyncMock())
     db = Database(str(tmp_path / "contexts.db"), "ContextJournalTest")
     store = ContextStore(db)
     await store.initialize()
@@ -253,3 +259,48 @@ async def test_historyBlockRendersLegacySummaryRow(journalEnv):
     assert "旧库摘要正文" in text
     assert "#1 echo" not in text
     assert "#2 echo → 已完成" in text
+
+
+async def test_cleanupStaleContextsOnceRemovesIdleContexts(journalEnv, monkeypatch):
+    """闲置超期的上下文被清理轮删掉，返回删除数量。"""
+    import time as timeModule
+
+    _, store, db = journalEnv
+    await store.finishTask("journal-task", "completed", 1)
+    stale = timeModule.time() - 30 * 86400
+    await db.run(lambda conn: conn.execute("UPDATE contexts SET lastActivity=?", (stale,)))
+    monkeypatch.setattr("utils.llm.context.journal.getContextStore", lambda: store)
+
+    assert await cleanupStaleContextsOnce() == 1
+    assert await store.listContexts() == []
+
+
+async def test_cleanupStaleContextsOnceInitializesFreshStore(tmp_path, monkeypatch):
+    """没跑过任务的空库也能直接进清理轮：Once 内部补建表，不依赖首个 LLM 任务。"""
+    monkeypatch.setattr(crypto, "KEY_PATH", str(tmp_path / ".chatKey"))
+    monkeypatch.setattr(crypto, "_fernetCache", Fernet(Fernet.generate_key()))
+    monkeypatch.setattr("utils.core.database.getResourceManager", lambda: MagicMock())
+    monkeypatch.setattr("utils.llm.context.journal.logSystemEvent", AsyncMock())
+    store = ContextStore(Database(str(tmp_path / "fresh.db"), "ContextCleanupTest"))
+
+    monkeypatch.setattr("utils.llm.context.journal.getContextStore", lambda: store)
+
+    assert await cleanupStaleContextsOnce() == 0
+    assert await store.listContexts() == []
+
+
+def test_historyRecordRendersReceiptLine():
+    """送审状态的记录带回执时，历史块渲染补一行结局（不带正文，省字符预算）。"""
+    record = {
+        "position": 3, "status": "submitted",
+        "content": {
+            "name": "message", "args": {"text": "初稿"}, "result": {},
+            "receipt": {"outcome": "sent", "text": "编辑后的正文"},
+        },
+    }
+
+    text = renderHistoryRecord(record)
+
+    assert "已送审" in text
+    assert "回执：已发送" in text
+    assert "编辑后的正文" not in text

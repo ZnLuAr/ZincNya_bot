@@ -310,6 +310,32 @@ class ContextStore:
         await self._run(lambda: self._db.run(finish), write=True, allowPaused=True)
 
 
+    async def appendReceipt(self, contextID, taskID, operationIndex, receipt: dict) -> bool:
+        """
+        给已持久化的操作记录追加审核回执（送审之后的人工处理事实）。
+
+        回执不改记录状态：状态是送审时点的快照，回执是此后追加的结局。
+        目标记录不存在（已被清理或压缩）时返回 False，由调用方降级记录。
+        """
+        def append(conn):
+            self._transaction(conn)
+            row = conn.execute(
+                "SELECT content FROM records WHERE contextID=? AND taskID=? AND operationIndex=?",
+                (contextID, taskID, operationIndex),
+            ).fetchone()
+            if row is None:
+                return False
+            content = self._decode(row["content"])
+            content["receipt"] = receipt
+            conn.execute(
+                "UPDATE records SET content=? WHERE contextID=? AND taskID=? AND operationIndex=?",
+                (self._encode(content), contextID, taskID, operationIndex),
+            )
+            return True
+
+        return await self._run(lambda: self._db.run(append), write=True, allowPaused=True)
+
+
 
 
     async def listContexts(self) -> list[dict]:
@@ -457,6 +483,50 @@ class ContextStore:
             conn.execute("DELETE FROM contexts WHERE contextID=?", (contextID,))
 
         await self._run(lambda: self._db.run(delete), write=True)
+
+
+    async def deleteContextsByChat(self, chatID) -> list[str]:
+        """删除一个聊天的全部工作上下文（清空聊天记录时的联动清理路径）。"""
+        def purge(conn):
+            self._transaction(conn)
+            rows = conn.execute(
+                "SELECT contextID FROM contexts WHERE chatID=?", (str(chatID),),
+            ).fetchall()
+            if not rows:
+                return []
+            if conn.execute(
+                "SELECT 1 FROM tasks t JOIN contexts c ON c.contextID=t.contextID"
+                " WHERE c.chatID=? AND t.status='running'",
+                (str(chatID),),
+            ).fetchone():
+                raise _StateConflict("该聊天仍有运行中的任务")
+            for row in rows:
+                conn.execute("DELETE FROM contexts WHERE contextID=?", (row["contextID"],))
+            return [row["contextID"] for row in rows]
+
+        return await self._run(lambda: self._db.run(purge), write=True)
+
+
+    async def deleteStaleContexts(self, maxIdleSeconds: float) -> list[str]:
+        """
+        删除连续闲置超过期限且没有运行中任务的上下文，返回删除的 contextID。
+
+        期限比对与删除在同一事务内完成，清理与新活动之间没有竞态窗口；
+        当前指向随级联约束一并清除，此后该聊天的下一条接入消息建立新上下文。
+        """
+        def cleanup(conn):
+            self._transaction(conn)
+            cutoff = time.time() - maxIdleSeconds
+            rows = conn.execute(
+                "SELECT contextID FROM contexts WHERE lastActivity<? AND contextID NOT IN"
+                " (SELECT DISTINCT contextID FROM tasks WHERE status='running')",
+                (cutoff,),
+            ).fetchall()
+            for row in rows:
+                conn.execute("DELETE FROM contexts WHERE contextID=?", (row["contextID"],))
+            return [row["contextID"] for row in rows]
+
+        return await self._run(lambda: self._db.run(cleanup), write=True)
 
 
     async def compactContext(self, contextID, taskID, operationIndex, keepFromPosition, summaryText: str) -> None:

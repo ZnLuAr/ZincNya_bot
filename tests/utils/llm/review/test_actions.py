@@ -47,6 +47,7 @@ from utils.llm.review.actions import (
     reviewRetry,
     reviewSend,
     settleTriggerReaction,
+    writeReviewReceipt,
 )
 
 
@@ -807,3 +808,75 @@ class TestRefreshMemoryReviewItem:
         assert refreshed is True
         assert item["action"] is fresh
         mockBuild.assert_awaited_once_with(MemoryAction.fromDict(_memoryItem()["action"]))
+
+
+# ===========================================================================
+# 审核回执（writeReviewReceipt）
+# ===========================================================================
+
+class TestReviewReceipt:
+    """writeReviewReceipt：审核终结把结局写进产生内容的操作记录"""
+
+    async def _seedSubmittedRecord(self, store):
+        contextID = await store.createContext("-100")
+        taskID = "receipt-task"
+        await store.createTask(contextID, taskID)
+        await store.beginOperation(contextID, taskID, 1, "message", {"text": "初稿"})
+        await store.finishOperation(contextID, taskID, 1, "submitted", {"modelText": "", "display": ""})
+        return {"taskID": taskID, "contextID": contextID, "operationIndex": 1, "modelCall": 1}
+
+    async def test_sent_receipt_attached_on_send(self, contextStore, monkeypatch):
+        """发送成功后回执带实际正文写进目标记录；送审状态不被改写。"""
+        monkeypatch.setattr("utils.llm.review.actions.getContextStore", lambda: contextStore)
+        forkOf = await self._seedSubmittedRecord(contextStore)
+        item = {
+            "kind": "reply", "chatID": "-100", "messageID": 9, "originalMsg": "原文",
+            "reply": "编辑后的正文", "forkOf": forkOf,
+        }
+
+        with (
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock),
+            patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
+        ):
+            await reviewSend(object(), item)
+
+        records = await contextStore.readRecords(forkOf["contextID"])
+        receipt = records[0]["content"]["receipt"]
+        assert receipt["outcome"] == "sent"
+        assert receipt["text"] == "编辑后的正文"
+        assert records[0]["status"] == "submitted"
+
+    async def test_cancelled_receipt_attached_on_cancel(self, contextStore, monkeypatch):
+        monkeypatch.setattr("utils.llm.review.actions.getContextStore", lambda: contextStore)
+        forkOf = await self._seedSubmittedRecord(contextStore)
+        item = {"kind": "reply", "originalMsg": "原文", "reply": "回复", "forkOf": forkOf}
+
+        with patch("utils.llm.review.actions.logAction", new_callable=AsyncMock):
+            await reviewCancel(object(), item)
+
+        records = await contextStore.readRecords(forkOf["contextID"])
+        assert records[0]["content"]["receipt"]["outcome"] == "cancelled"
+
+    async def test_missing_record_degrades_to_warning(self, monkeypatch):
+        """目标记录已不存在：落空记 WARNING，不向审核动作抛异常。"""
+        store = MagicMock()
+        store.appendReceipt = AsyncMock(return_value=False)
+        monkeypatch.setattr("utils.llm.review.actions.getContextStore", lambda: store)
+        item = {"kind": "reply", "originalMsg": "原文", "forkOf": {
+            "taskID": "gone", "contextID": "gone", "operationIndex": 1,
+        }}
+
+        with patch("utils.llm.review.actions.logSystemEvent", new_callable=AsyncMock) as mockLog:
+            await writeReviewReceipt(item, {"outcome": "cancelled", "at": 1.0})
+
+        mockLog.assert_awaited_once()
+        assert mockLog.await_args.args[0] == "LLM 审核回执落空"
+
+    async def test_item_without_forkof_is_skipped(self, monkeypatch):
+        """没有分叉定位的审核项直接跳过，不触碰存储。"""
+        def explode():
+            raise AssertionError("不应触碰存储")
+
+        monkeypatch.setattr("utils.llm.review.actions.getContextStore", explode)
+
+        await writeReviewReceipt({"kind": "reply", "originalMsg": "x"}, {"outcome": "cancelled"})

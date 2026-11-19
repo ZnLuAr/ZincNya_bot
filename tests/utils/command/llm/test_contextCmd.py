@@ -247,3 +247,63 @@ async def test_dispatchRoutesContext(monkeypatch, capsys):
 
     assert routed == [[], ["show", "-100"]]
     assert capsys.readouterr().out == ""
+
+
+async def test_deleteRemovesContext(contextCmdStore, capsys):
+    contextID, _ = await _seedChatContext(contextCmdStore)
+
+    await handleContextCommand(["delete", contextID[:8]], app=None)
+
+    out = capsys.readouterr().out
+    assert f"已删除工作上下文 {contextID}" in out
+    assert await contextCmdStore.listContexts() == []
+
+
+async def test_deleteByChatIDRemovesCurrentContext(contextCmdStore, capsys):
+    contextID, _ = await _seedChatContext(contextCmdStore)
+
+    await handleContextCommand(["delete", "-100"], app=None)
+
+    assert "已删除" in capsys.readouterr().out
+    assert await contextCmdStore.listContexts() == []
+
+
+async def test_deleteRejectsRunningTask(contextCmdStore, capsys):
+    contextID, _ = await _seedChatContext(contextCmdStore)
+    await contextCmdStore.createTask(contextID, str(uuid4()))
+
+    await handleContextCommand(["delete", "-100"], app=None)
+
+    assert "运行中的任务" in capsys.readouterr().out
+    assert len(await contextCmdStore.listContexts()) == 1
+
+
+async def test_deleteWithoutMatchPrintsError(contextCmdStore, capsys):
+    await handleContextCommand(["delete", "deadbeef"], app=None)
+
+    assert "没有匹配" in capsys.readouterr().out
+
+
+async def test_deleteWithoutTokenPrintsSubcommandTable(contextCmdStore, capsys):
+    await handleContextCommand(["delete"], app=None)
+
+    out = capsys.readouterr().out
+    assert "可用的子命令有" in out
+    assert "delete <id|chatID>" in out
+
+
+async def test_receiptRendersInDetail(contextCmdStore, capsys):
+    contextID, _ = await _seedChatContext(contextCmdStore)
+    taskID = str(uuid4())
+    await contextCmdStore.createTask(contextID, taskID)
+    await contextCmdStore.beginOperation(contextID, taskID, 1, "message", {"text": "初稿"})
+    await contextCmdStore.finishOperation(contextID, taskID, 1, "submitted", {"modelText": "", "display": ""})
+    await contextCmdStore.appendReceipt(
+        contextID, taskID, 1, {"outcome": "sent", "text": "编辑后的正文", "at": 1737000000.0},
+    )
+
+    await handleContextCommand(["show", contextID[:8]], app=None)
+
+    out = capsys.readouterr().out
+    assert "回执：已发送" in out
+    assert "正文：编辑后的正文" in out

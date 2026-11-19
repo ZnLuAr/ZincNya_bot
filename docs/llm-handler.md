@@ -92,7 +92,7 @@ utils/llm/
 ├── messagePrep.py      # Telegram 消息正文、引用与来源提取
 ├── models.py           # 消息、任务请求和收集结果的数据对象
 ├── task.py             # 任务入口：runRequest 运行任务（可带 ForkStart 分叉），collectOutput 只收集不送出（评估脚本用）
-├── statusCards.py      # 任务状态卡：开始前投递、结束后改写终态
+├── statusCards.py      # 任务状态卡：开始前投递、运行中改写余额行、结束后改写终态
 ├── trigger.py          # 群聊触发判断（私聊 / @entity / 关键词）
 ├── promptSafety.py     # 提示注入防护（分隔符中和）
 ├── vision.py           # 图片引用提取与下载
@@ -304,7 +304,7 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 | 4 | 创建 `TaskRequest` | 保存消息批次；任一消息启用上下文或 one-shot 标记生效时加载上下文。展示原文和 `DisplayBlocks`（前缀只放图片标注）是它的派生属性，用到时再取 |
 | 5 | 生成 `taskID`、`sendTaskStatusCards(...)` | on/off 模式向每位管理员投递任务启动状态卡（含触发消息预览与停止按钮）；一位都没送达时不调用模型，向触发方发提示（`_HINT_STATUS_FAIL`）并结束。console 模式不投卡，本地控制台即状态入口 |
 | 6 | `_sendTypingActionSafely(...)` | 尝试发送 typing 状态 |
-| 7 | `runRequest(request, capabilities=[...], taskID=taskID)` | 准备一次模型输入后进入操作循环；模型每输出一条发言、一个记忆操作或一个 reaction，循环就交给这里用 `makeDeliveryCapabilities` 组装的三个能力（`makeSendingMessageCapability` / `makeSubmittingMemoryCapability` / `makeReactionCapability`）：发言和记忆操作按 `autoMode` 直接送出或送审，reaction 直接生效，实际结果都交还模型 |
+| 7 | `runRequest(request, capabilities=[...], taskID=taskID, progressCallback=makeProgressReporter(...))` | 准备一次模型输入后进入操作循环；模型每输出一条发言、一个记忆操作或一个 reaction，循环就交给这里用 `makeDeliveryCapabilities` 组装的三个能力（`makeSendingMessageCapability` / `makeSubmittingMemoryCapability` / `makeReactionCapability`）：发言和记忆操作按 `autoMode` 直接送出或送审，reaction 直接生效，实际结果都交还模型。每次模型调用成功返回后触发进度回调，把状态卡改写为任务余额行（`⏳ 模型调用 N/16 · 操作 M 个`，操作数按已落账口径滞后一批，停止按钮保留）；console 模式没有卡片，工厂返回 None 不做运行中展示 |
 | 8 | `finalizeTaskStatusCards(...)` | 把状态卡改写为终态（结束原因、调用与操作统计，撤下停止按钮） |
 | 9 | `addRateLimit(userID)` 与收尾 | 模型至少成功响应过一次才添加冷却；正常结束时不再有动作（模型一个操作都没输出就结束的，只记一条日志）；没能正常完成时记日志，并由 `_notifyAbnormalEnd` 向触发方发一句固定说明，每个任务最多一句 |
 
@@ -324,7 +324,9 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 
 `includeContext=True` 的请求使用聊天的共享上下文（原子获取或创建），其余请求各自新建独立上下文。同一上下文的任务经 `utils/llm/context/runtime.py` 的执行权串行：一次只跑一个任务，后来的在锁上排队。任务开始运行时登记到运行任务表（持有 `stopEvent`），ops 通过控制台或 Telegram 的 `llm tasks` 查看、`llm stop <taskID>` 按唯一前缀停止。停止只置位信号，不打断进行中的模型请求与操作；同时作废同上下文已排队未开始的请求（generation 递增，它们返回 `STOPPED` 且不留任务记录）。排队作废的请求没有调用过模型，不计入速率限制。
 
-持久化的内容（含解密后的记录与压缩摘要）由控制台 `llm context` 查看：无参数按活跃时间列出上下文（每页 20 条，`--page <n>` 翻页，`*` 标聊天当前指向，预览行取该上下文最后一条记录——message 展示正文、压缩记录展示摘要、tool 展示函数名），`llm context show <contextID 前缀或 chatID>` 展示单个上下文的元信息、任务列表与逐条操作记录。命令只读，不提供删除入口。
+持久化的内容（含解密后的记录与压缩摘要）由控制台 `llm context` 查看：无参数按活跃时间列出上下文（每页 20 条，`--page <n>` 翻页，`*` 标聊天当前指向，预览行取该上下文最后一条记录——message 展示正文、压缩记录展示摘要、tool 展示函数名），`llm context show <contextID 前缀或 chatID>` 展示单个上下文的元信息、任务列表与逐条操作记录，`llm context delete <id|chatID>` 删除单个上下文（含任务与记录，有运行中任务时拒绝）。
+
+闲置清理是后台任务（`utils.llm.context.journal:cleanupStaleContexts`，每日扫描）：上下文连续 `LLM_CONTEXT_IDLE_DELETE_DAYS`（21 天）无活动后删除，期限比对与删除在同一事务内，运行中任务不被清理；聊天的当前指向随级联清除，该聊天下一条接入消息会建立新上下文。按聊天整体清理的路径（`deleteContextsByChat`）已就绪，等待清空聊天记录的入口接入后联动。
 
 获得执行权后，前序任务的持久化操作记录会渲染成 `<WORK_CONTEXT_HISTORY>` 扩展块注入模型输入（`ContextTier.LOW_TRUST`，容量上限 `LLM_CONTEXT_HISTORY_MAX_CHARS`，超限丢最旧）。块内格式与任务内 `<OPERATION_LOG>` 一致，内容经分隔符中和；记忆操作落盘时只剩定位字段，正文不会经此回流。历史读取失败不阻断任务：记 WARNING 后按无历史继续。
 
@@ -332,7 +334,7 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 
 **工作上下文压缩（compact）**：每次调用模型前，输入字符量（system 消息 + 操作说明 + user 文本 + 操作记录渲染；图片的 base64 载荷不占文本容量，不计入）达到容量阈值（`contextInputCapacityChars`，未配置时 `LLM_COMPACT_DEFAULT_CAPACITY_CHARS=60000`；触发比 `LLM_COMPACT_TRIGGER_RATIO=0.8`）时，把操作记录前段交给一次摘要调用压成 `[前情摘要]`，尾部按 `LLM_COMPACT_KEEP_TAIL_RATIO=0.25` 保留原文。压缩是一条真实操作记录（`name="compact"`，摘要正文即操作结果），渲染与分叉语义和普通操作一致：计入任务记录与「操作 N 个」计数（状态卡与任务日志可见），序号由循环提前分配给压缩、新操作从它之后接续；持久层同事务删前段、插压缩行并把保留行重排连续。旧库已有的旧版摘要行读取时兼容渲染，无需迁移。摘要调用计入 16 次调用上限，只剩一次额度时不发起；没有记录可压（首轮且无继承记录）时也不进入压缩，不占额度；摘要调用失败或空返回时记 WARNING 降级继续，本任务不再尝试（提前分配的序号不回收，后续操作序号跳一号）。已被压缩清理的操作不能再作为分叉点。
 
-审核后的批准、编辑与取消尚未写回操作记录。聊天按位置补新、21 天清理和清空聊天时的联动清理仍待接入。（目标行为见[内部设计](internal/llm-message-action-loop.md)。）
+审核终结时回执会写回操作记录（`writeReviewReceipt`，`utils/llm/review/actions.py`）：发送（含编辑后发送）记结局与实际正文，取消记结局；回执是送审之后追加的事实，不改写记录状态。目标记录已被清理或压缩时落空记 WARNING，不影响审核动作。聊天按位置补新仍待接入。（目标行为见[内部设计](internal/llm-message-action-loop.md)。）
 
 ---
 
@@ -643,7 +645,7 @@ def register():
 /llm memory -on | -off       长期记忆
 /llm tasks                    列出运行中的 LLM 任务
 /llm stop <taskID>            停止一个运行中的任务（支持唯一前缀）
-/llm context [--page <n> | show <id|chatID>] 查看工作上下文（仅控制台）
+/llm context [--page <n> | show|delete <id|chatID>] 查看 / 删除工作上下文（仅控制台）
 ```
 
 记忆条目的增删改查走**控制台**命令（`llm memory add | edit | list | retrieval legacy|hybrid | status`，见 `utils/command/llm/memoryCmd.py`），不在 Telegram 端：`retrieval hybrid` 只切换运行时配置，不安装模型，默认保持 `legacy`；`status` 只读地输出模式、校准原因、条目计数、向量覆盖率与容量饱和标记，不输出正文或 hint，也不会因为查看状态而启动编码器。

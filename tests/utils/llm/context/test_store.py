@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+import time
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
@@ -563,3 +564,75 @@ async def test_LatestPreviewsSkipsCorruptedRow(storeEnv):
     ))
 
     assert await store.latestPreviews([contextID]) == {}
+
+
+async def test_DeleteStaleContextsRemovesIdleAndKeepsActiveOrRunning(storeEnv):
+    """闲置超期的上下文连同当前指向删除；活跃与运行中的保留（同事务比对期限）。"""
+    store, db, _ = storeEnv
+    stale = time.time() - 30 * 86400
+    idleID, idleTask = await newTask(store)
+    await store.finishTask(idleTask, "completed", 1)
+    sharedID = await store.createContext("-100", shared=True)
+    runningID, _ = await newTask(store)
+    for contextID in (idleID, sharedID, runningID):
+        await db.run(lambda conn, cid=contextID: conn.execute(
+            "UPDATE contexts SET lastActivity=? WHERE contextID=?", (stale, cid),
+        ))
+
+    removed = await store.deleteStaleContexts(21 * 86400)
+
+    assert set(removed) == {idleID, sharedID}
+    assert {row["contextID"] for row in await store.listContexts()} == {runningID}
+    assert await queryRows(db, "SELECT chatID FROM currentContexts") == []
+
+
+async def test_DeleteStaleContextsKeepsRecentWithoutRunningProtection(storeEnv):
+    """lastActivity 在期限内的上下文即使没有任务也保留——保留依据是活跃而非任务。"""
+    store, _, _ = storeEnv
+    freshID = await store.createContext("-100")
+
+    assert await store.deleteStaleContexts(21 * 86400) == []
+    assert [row["contextID"] for row in await store.listContexts()] == [freshID]
+
+
+async def test_DeleteContextsByChatRemovesAllAndRejectsRunning(storeEnv):
+    """按聊天清理走删除路径清掉该聊天全部上下文；该聊天有运行中任务时拒绝。"""
+    store, db, _ = storeEnv
+    firstID, firstTask = await newTask(store)
+    await store.finishTask(firstTask, "completed", 1)
+    sharedID = await store.createContext("-100", shared=True)
+    otherID = await store.createContext("-999")
+
+    removed = await store.deleteContextsByChat("-100")
+
+    assert set(removed) == {firstID, sharedID}
+    assert [row["contextID"] for row in await store.listContexts()] == [otherID]
+
+    runningID, _ = await newTask(store)
+    with pytest.raises(ContextStorageError):
+        await store.deleteContextsByChat("-100")
+    assert {row["contextID"] for row in await store.listContexts()} == {otherID, runningID}
+
+
+async def test_AppendReceiptAttachesFactWithoutTouchingStatus(storeEnv):
+    """回执作为追加事实写进记录内容；送审状态不被改写。"""
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    await store.beginOperation(contextID, taskID, 1, "message", {"text": "初稿"})
+    await store.finishOperation(contextID, taskID, 1, "submitted", {"modelText": "", "display": ""})
+
+    assert await store.appendReceipt(
+        contextID, taskID, 1, {"outcome": "sent", "text": "实际正文", "at": 1.0},
+    ) is True
+
+    records = await store.readRecords(contextID)
+    assert records[0]["content"]["receipt"]["text"] == "实际正文"
+    assert records[0]["status"] == "submitted"
+
+
+async def test_AppendReceiptReportsMissingRecord(storeEnv):
+    """目标记录不存在（已清理或压缩）时返回 False，不抛异常。"""
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store)
+
+    assert await store.appendReceipt(contextID, taskID, 1, {"outcome": "cancelled"}) is False

@@ -50,6 +50,7 @@ from utils.llm.review.cards import truncateCardText
 from utils.llm.statusCards import (
     STATUS_PREVIEW_LEN,
     finalizeTaskStatusCards,
+    makeProgressReporter,
     sendTaskStatusCards,
 )
 from utils.llm.task import runRequest
@@ -265,6 +266,8 @@ async def _runLLMPipeline(
                 autoMode=autoMode, opsList=opsList,
             ),
             taskID=taskID,
+            # console 模式没有状态卡，工厂返回 None，循环不做运行中展示
+            progressCallback=makeProgressReporter(context, statusCards, request, taskID),
         )
         await finalizeTaskStatusCards(
             context, statusCards, outcome,

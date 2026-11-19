@@ -5,9 +5,15 @@
 记忆操作的持久化内容保留定位字段与状态；完整正文由本任务的内存记录和记忆库持有。
 """
 
+import asyncio
 import json
 
-from config import LLM_CONTEXT_DB_PATH, LLM_CONTEXT_HISTORY_MAX_CHARS
+from config import (
+    LLM_CONTEXT_CLEANUP_INTERVAL_SECONDS,
+    LLM_CONTEXT_DB_PATH,
+    LLM_CONTEXT_IDLE_DELETE_DAYS,
+    LLM_CONTEXT_HISTORY_MAX_CHARS,
+)
 
 from utils.core.database import Database
 from utils.core.logger import logSystemEvent, LogLevel
@@ -45,9 +51,18 @@ RECORD_STATUS_LABELS = {
     "expired": "已过期（送审后未完成）",
 }
 
+# 审核回执结局到展示文字；回执是送审之后追加的人工处理事实，不改变记录状态
+RECEIPT_OUTCOME_LABELS = {
+    "sent": "已发送",
+    "cancelled": "已取消",
+}
+
 # 历史块是前序任务的概览，单条参数与结果的截断比任务内操作记录更紧凑
 _HISTORY_ARG_LEN = 400
 _HISTORY_RESULT_LEN = 400
+
+# 启动后首轮清理的延迟：扫描间隔是一天，每日重启的部署等不到第一轮
+_FIRST_CLEANUP_DELAY_SECONDS = 300
 
 
 
@@ -64,6 +79,35 @@ def getContextStore() -> ContextStore:
     if store is None:
         raise StorageNotInitialized("工作上下文存储尚未初始化")
     return store
+
+
+async def cleanupStaleContextsOnce() -> int:
+    """清理一轮闲置上下文；建表尚未发生时在此补做（重启后 recover 语义正确）。"""
+    store = getContextStore()
+    await store.initialize()
+    removed = await store.deleteStaleContexts(LLM_CONTEXT_IDLE_DELETE_DAYS * 86400)
+    if removed:
+        await logSystemEvent(
+            "LLM 工作上下文闲置清理", f"删除 {len(removed)} 个上下文", LogLevel.INFO,
+        )
+    return len(removed)
+
+
+async def cleanupStaleContexts():
+    """后台任务：周期清理闲置超过保留期限的工作上下文。"""
+    firstRound = True
+    while True:
+        try:
+            delay = _FIRST_CLEANUP_DELAY_SECONDS if firstRound else LLM_CONTEXT_CLEANUP_INTERVAL_SECONDS
+            firstRound = False
+            await asyncio.sleep(delay)
+            await cleanupStaleContextsOnce()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            await logSystemEvent(
+                "LLM 工作上下文清理失败", type(e).__name__, LogLevel.ERROR, exception=e,
+            )
 
 
 async def buildHistoryBlock(store: ContextStore, contextID: str) -> tuple[ContextTier, str, str] | None:
@@ -120,6 +164,10 @@ def renderHistoryRecord(record: dict) -> str:
         # 先中和再截断，避免截断把中和产生的标记劈成两半
         resultText = neutralizePromptDelimiters(resultText).replace("\n", "\n    ")
         lines.append(f"  结果：{resultText[:_HISTORY_RESULT_LEN]}")
+    receipt = content.get("receipt")
+    if receipt:
+        outcome = RECEIPT_OUTCOME_LABELS.get(receipt.get("outcome"), receipt.get("outcome", "?"))
+        lines.append(f"  回执：{outcome}")
     return "\n".join(lines)
 
 

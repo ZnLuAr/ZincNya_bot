@@ -53,7 +53,7 @@ _LLM_SUBCOMMANDS = {
     "review": "打开控制台审核队列",
     "tasks": "列出运行中的 LLM 任务",
     "stop <taskID>": "停止一个运行中的任务（taskID 支持唯一前缀）",
-    "context [show <id|chatID>]": "查看工作上下文（无参数列出可翻页，show 看详情）",
+    "context [show|delete <id|chatID>]": "查看 / 删除工作上下文（无参数列出可翻页）",
 }
 
 
@@ -239,6 +239,7 @@ def getHelp():
             "/llm stop <taskID>                   停止一个运行中的任务（支持前缀）\n"
             "/llm context [--page <n>]            查看工作上下文列表（--page 翻页）\n"
             "/llm context show <id|chatID>        查看单个上下文的任务与操作记录\n"
+            "/llm context delete <id|chatID>      删除一个工作上下文（含任务与记录）\n"
         ),
         "example": (
             "/llm status                          查看当前配置\n"
@@ -257,5 +258,6 @@ def getHelp():
             "/llm knowledge search 编程语言       测试检索相关条目\n"
             "/llm knowledge maxresults 5          设置召回 5 条\n"
             "/llm context show <chatID>           查看该聊天的工作上下文\n"
+            "/llm context delete <id 前缀>         删除闲置的旧工作上下文\n"
         ),
     }

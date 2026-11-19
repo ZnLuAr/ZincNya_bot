@@ -10,8 +10,8 @@ llmContext.db 且内容列加密，本命令把解密后的实际存储展示给
 import json
 import time
 
-from utils.llm.context.journal import getContextStore, RECORD_STATUS_LABELS
-from utils.llm.context.store import StorageNotInitialized
+from utils.llm.context.journal import getContextStore, RECORD_STATUS_LABELS, RECEIPT_OUTCOME_LABELS
+from utils.llm.context.store import ContextStorageError, StorageNotInitialized
 from utils.llm.operation.types import COMPACT_OPERATION_NAME
 
 from .._helpRender import renderSubcommands
@@ -41,6 +41,7 @@ _TASK_STATUS_LABELS = {
 _CONTEXT_SUBCOMMANDS = {
     "(无参数) [--page <n>]": "列出工作上下文（* 为聊天当前指向，--page 翻页）",
     "show <id|chatID>": "查看单个上下文的任务与操作记录（contextID 前缀或 chatID）",
+    "delete <id|chatID>": "删除一个工作上下文（含任务与记录；有运行中任务时拒绝）",
 }
 
 # 存储尚未初始化（还没跑过 LLM 任务，建表延迟到第一个任务）时的提示
@@ -139,6 +140,15 @@ def _renderRecord(record: dict) -> list[str]:
     resultText = (content.get("result") or {}).get("modelText") or ""
     if resultText:
         lines.append("    结果：" + _truncate(resultText, _RESULT_MAX_CHARS))
+    receipt = content.get("receipt")
+    if receipt:
+        outcome = RECEIPT_OUTCOME_LABELS.get(receipt.get("outcome"), receipt.get("outcome", "?"))
+        line = f"    回执：{outcome}"
+        if receipt.get("at"):
+            line += f"  {_formatTime(receipt['at'], withDate=False)}"
+        lines.append(line)
+        if receipt.get("text"):
+            lines.append("    正文：" + _truncate(receipt["text"], _RESULT_MAX_CHARS))
     return lines
 
 
@@ -171,6 +181,24 @@ async def _formatContextDetail(token: str) -> str:
         lines.extend(_renderRecord(record))
 
     return "\n".join(lines) + "\n"
+
+
+async def _deleteContext(token: str) -> None:
+    """定位并删除一个上下文；业务拒绝（如仍有运行中任务）与故障分开报告。"""
+    try:
+        store = getContextStore()
+        rows = await store.listContexts()
+        contextID = _resolveContextID(rows, token)
+        await store.deleteContext(contextID)
+        print(f"已删除工作上下文 {contextID}\n")
+    except ValueError as e:
+        print(f"❌ {e}\n")
+    except StorageNotInitialized:
+        print(_UNINITIALIZED_HINT)
+    except ContextStorageError as e:
+        print(f"❌ {e}\n")
+    except Exception as e:
+        print(f"❌ 删除失败：{e}\n")
 
 
 async def _printContextDetail(token: str) -> None:
@@ -219,5 +247,10 @@ async def handleContextCommand(rest: list[str], app):
             print(renderSubcommands("/llm context 可用的子命令有", _CONTEXT_SUBCOMMANDS))
             return
         await _printContextDetail(rest[1])
+    elif rest[0].lower() == "delete":
+        if len(rest) < 2:
+            print(renderSubcommands("/llm context 可用的子命令有", _CONTEXT_SUBCOMMANDS))
+            return
+        await _deleteContext(rest[1])
     else:
         print(renderSubcommands("/llm context 可用的子命令有", _CONTEXT_SUBCOMMANDS))

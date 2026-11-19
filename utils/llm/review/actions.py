@@ -14,6 +14,7 @@ console 与 chatScreen 两端直接使用；Telegram 按钮的重试也走这里
 """
 
 import json
+import time
 import uuid
 from typing import Awaitable, Callable
 
@@ -63,6 +64,7 @@ async def reviewRetry(
     feedback: str = "",
     startCards: Callable[[str], Awaitable[list]] | None = None,
     finishCards: Callable[[list, TaskOutcome], Awaitable[None]] | None = None,
+    progressCallback: Callable[[int, int], Awaitable[None]] | None = None,
     logLabel: str = "retry",
 ) -> TaskOutcome:
     """
@@ -77,6 +79,8 @@ async def reviewRetry(
         startCards: 任务开始前投递状态卡的回调（参数 taskID，返回投递结果列表）；
                     传入但全部投递失败时中止重试
         finishCards: 任务结束后收尾状态卡的回调（参数为投递结果与 outcome）
+        progressCallback: 透传给操作循环的进度回调（每次模型调用后触发），
+                    运行中改写状态卡的任务余额行
         logLabel: 重试日志的标签
 
     返回新任务的 TaskOutcome。forkOf 缺失、任务登记不可用（过期 / 淘汰）或
@@ -159,6 +163,7 @@ async def reviewRetry(
             sourceTaskID=forkOf["taskID"],
             sourceOperationIndex=forkOf["operationIndex"],
         ),
+        progressCallback=progressCallback,
     )
 
     if finishCards is not None:
@@ -286,6 +291,26 @@ async def settleTriggerReaction(item: dict, bot) -> None:
         )
 
 
+async def writeReviewReceipt(item: dict, receipt: dict) -> None:
+    """把审核回执写进产生该内容的操作记录；记录已不存在或存储异常时降级 WARNING。"""
+    forkOf = item.get("forkOf")
+    if not forkOf:
+        return
+    try:
+        store = getContextStore()
+        written = await store.appendReceipt(
+            forkOf["contextID"], forkOf["taskID"], forkOf["operationIndex"], receipt,
+        )
+        if not written:
+            await logSystemEvent(
+                "LLM 审核回执落空", "目标操作记录已不存在（可能已被清理或压缩）", LogLevel.WARNING,
+            )
+    except Exception as e:
+        await logSystemEvent(
+            "LLM 审核回执写入失败", type(e).__name__, LogLevel.WARNING, exception=e,
+        )
+
+
 async def reviewSend(bot, item: dict) -> bool:
     """
     发送审核项的 reply 至目标聊天，或执行记忆操作。
@@ -317,6 +342,7 @@ async def reviewSend(bot, item: dict) -> bool:
         "System", "LLM 审核：发送",
         f"原文：{item['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
+    await writeReviewReceipt(item, {"outcome": "sent", "text": item["reply"], "at": time.time()})
     await settleTriggerReaction(item, bot)
     return True
 
@@ -344,6 +370,7 @@ async def reviewCancel(bot, item: dict) -> None:
         "System", "LLM 审核：取消",
         f"原文：{item['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
+    await writeReviewReceipt(item, {"outcome": "cancelled", "at": time.time()})
     await settleTriggerReaction(item, bot)
 
 
