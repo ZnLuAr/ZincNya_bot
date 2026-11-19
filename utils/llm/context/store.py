@@ -29,6 +29,10 @@ class ContextStorageError(RuntimeError):
     """工作上下文的存储失败、数据损坏或状态转换被拒绝。"""
 
 
+class StorageNotInitialized(ContextStorageError):
+    """存储尚未建表（还没跑过第一个 LLM 任务），区别于读写故障。"""
+
+
 class _StateConflict(ContextStorageError):
     """业务状态冲突；原事务回滚，存储仍可接收后续工作。"""
 
@@ -48,7 +52,7 @@ class ContextStore:
     def requireWritable(self) -> None:
         """同步检查初始化和暂停状态，供模型调用前确认存储可用。"""
         if not self._initialized:
-            raise ContextStorageError("工作上下文存储尚未初始化")
+            raise StorageNotInitialized("工作上下文存储尚未初始化")
         if self._paused:
             raise ContextStorageError("工作上下文存储已暂停，需要健康试写恢复")
 
@@ -56,7 +60,7 @@ class ContextStore:
     async def _run(self, callback, *, write=False, allowPaused=False):
         async with self._lock:
             if not self._initialized:
-                raise ContextStorageError("工作上下文存储尚未初始化")
+                raise StorageNotInitialized("工作上下文存储尚未初始化")
             if write and not allowPaused:
                 self.requireWritable()
             return await self._waitForWrite(self._guard(callback, write=write))
@@ -306,6 +310,67 @@ class ContextStore:
         await self._run(lambda: self._db.run(finish), write=True, allowPaused=True)
 
 
+
+
+    async def listContexts(self) -> list[dict]:
+        """列出全部上下文的摘要（当前指向与任务计数），按活跃时间倒序；纯元数据不解密。"""
+        def listAll(conn):
+            conn.execute("BEGIN")
+            return [
+                dict(row) for row in conn.execute(
+                    "SELECT c.contextID, c.chatID, c.parentContextID, c.parentPosition, c.lastActivity,"
+                    " (cc.chatID IS NOT NULL) AS isCurrent,"
+                    " (SELECT COUNT(*) FROM records r WHERE r.contextID=c.contextID) AS recordCount,"
+                    " (SELECT COUNT(*) FROM tasks t WHERE t.contextID=c.contextID) AS taskCount,"
+                    " (SELECT COUNT(*) FROM tasks t WHERE t.contextID=c.contextID AND t.status='running')"
+                    " AS runningCount"
+                    " FROM contexts c LEFT JOIN currentContexts cc ON cc.contextID=c.contextID"
+                    " ORDER BY c.lastActivity DESC"
+                )
+            ]
+
+        return await self._run(lambda: self._db.run(listAll))
+
+
+    async def contextInfo(self, contextID) -> dict:
+        """读取单个上下文的元信息与任务列表（不含加密 metadata）；不存在时明确报告。"""
+        def info(conn):
+            conn.execute("BEGIN")
+            context = dict(self._context(conn, contextID))
+            tasks = [
+                dict(row) for row in conn.execute(
+                    "SELECT taskID, status, modelCalls FROM tasks WHERE contextID=? ORDER BY rowid",
+                    (contextID,),
+                )
+            ]
+            return {"context": context, "tasks": tasks}
+
+        return await self._run(lambda: self._db.run(info))
+
+
+    async def latestPreviews(self, contextIDs) -> dict:
+        """批量取一组上下文最后一条记录的解密内容，供列表预览。
+
+        个别行的内容损坏时跳过该行，不拖垮整次列表；没有记录的上下文不出现
+        在返回值里。
+        """
+        def latest(conn):
+            conn.execute("BEGIN")
+            previews = {}
+            for contextID in contextIDs:
+                row = conn.execute(
+                    "SELECT content FROM records WHERE contextID=? ORDER BY position DESC LIMIT 1",
+                    (contextID,),
+                ).fetchone()
+                if row is None:
+                    continue
+                try:
+                    previews[contextID] = self._decode(row["content"])
+                except Exception:
+                    continue
+            return previews
+
+        return await self._run(lambda: self._db.run(latest))
 
 
     async def readRecords(self, contextID) -> list[dict]:

@@ -34,6 +34,7 @@ from utils.llm.state import getReviewQueue
 from .knowledgeCmd import _handleKnowledgeCommand
 from .memoryCmd import _handleMemoryCommand
 from .taskCmd import handleTaskCommand
+from .contextCmd import handleContextCommand
 from .._helpRender import renderSubcommands
 from .review.consoleReview import handleConsoleReview
 
@@ -52,6 +53,7 @@ _LLM_SUBCOMMANDS = {
     "review": "打开控制台审核队列",
     "tasks": "列出运行中的 LLM 任务",
     "stop <taskID>": "停止一个运行中的任务（taskID 支持唯一前缀）",
+    "context [show <id|chatID>]": "查看工作上下文（无参数列出可翻页，show 看详情）",
 }
 
 
@@ -190,6 +192,9 @@ async def execute(app, args):
         case "tasks" | "stop":
             await handleTaskCommand(rest, app)
 
+        case "context":
+            await handleContextCommand(rest, app)
+
         case "knowledge":
             await _handleKnowledgeCommand(rest)
 
@@ -232,6 +237,8 @@ def getHelp():
             "/llm knowledge minscore <float>      设置最低分数阈值\n"
             "/llm tasks                           列出运行中的 LLM 任务\n"
             "/llm stop <taskID>                   停止一个运行中的任务（支持前缀）\n"
+            "/llm context [--page <n>]            查看工作上下文列表（--page 翻页）\n"
+            "/llm context show <id|chatID>        查看单个上下文的任务与操作记录\n"
         ),
         "example": (
             "/llm status                          查看当前配置\n"
@@ -249,5 +256,6 @@ def getHelp():
             "/llm knowledge reindex --force       强制重建知识库索引\n"
             "/llm knowledge search 编程语言       测试检索相关条目\n"
             "/llm knowledge maxresults 5          设置召回 5 条\n"
+            "/llm context show <chatID>           查看该聊天的工作上下文\n"
         ),
     }

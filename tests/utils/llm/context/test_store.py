@@ -492,3 +492,74 @@ async def test_CompactRejectsFinishedTaskWithoutPausing(storeEnv):
         await store.compactContext(contextID, taskID, 9, 2, "x")
     store.requireWritable()
     assert len(await store.readRecords(contextID)) == 1
+
+
+async def test_ListContextsReturnsAggregatesAndCurrentMark(storeEnv):
+    """列表带当前指向标记与记录 / 任务计数（含运行中），独立上下文无标记。"""
+    store, _, _ = storeEnv
+    assert await store.listContexts() == []
+
+    contextID, taskID = await newTask(store)
+    otherID = await store.createContext("-200", shared=True)
+    await store.beginOperation(contextID, taskID, 1, "message", {"text": "a"})
+    await store.beginOperation(contextID, taskID, 2, "message", {"text": "b"})
+    secondTask = str(uuid4())
+    await store.createTask(contextID, secondTask)
+
+    rows = {row["chatID"]: row for row in await store.listContexts()}
+    assert rows["-100"]["isCurrent"] == 0
+    assert rows["-100"]["recordCount"] == 2
+    assert rows["-100"]["taskCount"] == 2
+    assert rows["-100"]["runningCount"] == 2
+    assert rows["-200"]["isCurrent"] == 1
+    assert rows["-200"]["recordCount"] == 0
+    assert rows["-200"]["runningCount"] == 0
+    assert rows["-200"]["contextID"] == otherID
+
+
+async def test_ContextInfoListsTasksAndReportsMissing(storeEnv):
+    """详情返回上下文元信息与按创建排序的任务；不存在的上下文明确报告。"""
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    await store.finishTask(taskID, "completed", 5)
+
+    info = await store.contextInfo(contextID)
+    assert info["context"]["chatID"] == "-100"
+    assert info["context"]["contextID"] == contextID
+    assert [task["status"] for task in info["tasks"]] == ["completed"]
+    assert info["tasks"][0]["modelCalls"] == 5
+    assert "metadata" not in info["tasks"][0]
+
+    with pytest.raises(ContextStorageError):
+        await store.contextInfo("missing")
+
+
+async def test_LatestPreviewsReturnsLastRecordPerContext(storeEnv):
+    """预览批量取每个上下文最后一条记录；没有记录的上下文不出现。"""
+    store, db, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    emptyID = await store.createContext("-300")
+
+    await store.beginOperation(contextID, taskID, 1, "message", {"text": "第一条"})
+    await store.finishOperation(contextID, taskID, 1, "done", {"modelText": "一结果"})
+    await store.beginOperation(contextID, taskID, 2, "message", {"text": "第二条"})
+
+    previews = await store.latestPreviews([contextID, emptyID, "missing"])
+    assert list(previews) == [contextID]
+    assert previews[contextID]["name"] == "message"
+    assert previews[contextID]["args"] == {"text": "第二条"}
+    assert "result" not in previews[contextID]
+
+
+async def test_LatestPreviewsSkipsCorruptedRow(storeEnv):
+    """个别内容损坏的行被跳过，不拖垮整次预览。"""
+    store, db, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    await store.beginOperation(contextID, taskID, 1, "message", {"text": "正文"})
+
+    await db.run(lambda conn: conn.execute(
+        "UPDATE records SET content=? WHERE contextID=? AND position=1",
+        (b"not-a-fernet-blob", contextID),
+    ))
+
+    assert await store.latestPreviews([contextID]) == {}

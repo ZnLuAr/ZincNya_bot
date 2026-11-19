@@ -22,7 +22,7 @@ from utils.llm.operation.types import (
 )
 from utils.llm.promptSafety import neutralizePromptDelimiters
 
-from .store import ContextStore, ContextStorageError
+from .store import ContextStore, StorageNotInitialized
 
 
 _MEMORY_REFERENCE_FIELDS = ("action", "scope_type", "scope_id", "memory_id")
@@ -33,8 +33,9 @@ _MEMORY_REFERENCE_FIELDS = ("action", "scope_type", "scope_id", "memory_id")
 # 读取渲染时仍要还原成前情摘要
 _LEGACY_SUMMARY_NAME = "summary"
 
-# 持久化记录状态到展示文字（含 executing / expired 两个只在库里出现的中间态）
-_RECORD_STATUS_LABELS = {
+# 持久化记录状态到展示文字（含 executing / expired 两个只在库里出现的中间态）；
+# 历史块渲染与控制台 context 命令共用
+RECORD_STATUS_LABELS = {
     "done": "已完成",
     "submitted": "已送审",
     "failed": "失败",
@@ -61,7 +62,7 @@ def getContextStore() -> ContextStore:
     """取得启动时安装的存储，初始化失败时向任务入口报告。"""
     store = getStateManager().getLLMContextStore()
     if store is None:
-        raise ContextStorageError("工作上下文存储尚未初始化")
+        raise StorageNotInitialized("工作上下文存储尚未初始化")
     return store
 
 
@@ -111,7 +112,7 @@ def renderHistoryRecord(record: dict) -> str:
         argsText = argsText[:_HISTORY_ARG_LEN] + "……（已截断）"
     lines = [
         f"#{record['position']} {content.get('name', '?')} → "
-        f"{_RECORD_STATUS_LABELS.get(record['status'], record['status'])}",
+        f"{RECORD_STATUS_LABELS.get(record['status'], record['status'])}",
         f"  参数：{neutralizePromptDelimiters(argsText)}",
     ]
     resultText = (content.get("result") or {}).get("modelText") or ""

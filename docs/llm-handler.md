@@ -324,6 +324,8 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 
 `includeContext=True` 的请求使用聊天的共享上下文（原子获取或创建），其余请求各自新建独立上下文。同一上下文的任务经 `utils/llm/context/runtime.py` 的执行权串行：一次只跑一个任务，后来的在锁上排队。任务开始运行时登记到运行任务表（持有 `stopEvent`），ops 通过控制台或 Telegram 的 `llm tasks` 查看、`llm stop <taskID>` 按唯一前缀停止。停止只置位信号，不打断进行中的模型请求与操作；同时作废同上下文已排队未开始的请求（generation 递增，它们返回 `STOPPED` 且不留任务记录）。排队作废的请求没有调用过模型，不计入速率限制。
 
+持久化的内容（含解密后的记录与压缩摘要）由控制台 `llm context` 查看：无参数按活跃时间列出上下文（每页 20 条，`--page <n>` 翻页，`*` 标聊天当前指向，预览行取该上下文最后一条记录——message 展示正文、压缩记录展示摘要、tool 展示函数名），`llm context show <contextID 前缀或 chatID>` 展示单个上下文的元信息、任务列表与逐条操作记录。命令只读，不提供删除入口。
+
 获得执行权后，前序任务的持久化操作记录会渲染成 `<WORK_CONTEXT_HISTORY>` 扩展块注入模型输入（`ContextTier.LOW_TRUST`，容量上限 `LLM_CONTEXT_HISTORY_MAX_CHARS`，超限丢最旧）。块内格式与任务内 `<OPERATION_LOG>` 一致，内容经分隔符中和；记忆操作落盘时只剩定位字段，正文不会经此回流。历史读取失败不阻断任务：记 WARNING 后按无历史继续。
 
 **审核分叉重试**：回复审核项携带 `forkOf`（分叉定位），重试以目标操作为分叉点创建新任务——`forkContext` 在复制事务内按操作身份（来源任务 + 序号）解析分叉点，复制父上下文到该处为止（解析与复制同事务，无压缩重排竞态窗口），模型输入直接复用并附重试意图块。任务登记（模型输入与操作记录）驻内存（`utils/llm/context/basis.py`），TTL 与审核条目对齐、超 32 条淘汰最旧，过期或被淘汰的卡片失去重试能力但不影响批准/取消/编辑。console/chatScreen 审核面的重试固定回 console 队列，不随运行期 `autoMode` 漂移。
@@ -641,6 +643,7 @@ def register():
 /llm memory -on | -off       长期记忆
 /llm tasks                    列出运行中的 LLM 任务
 /llm stop <taskID>            停止一个运行中的任务（支持唯一前缀）
+/llm context [--page <n> | show <id|chatID>] 查看工作上下文（仅控制台）
 ```
 
 记忆条目的增删改查走**控制台**命令（`llm memory add | edit | list | retrieval legacy|hybrid | status`，见 `utils/command/llm/memoryCmd.py`），不在 Telegram 端：`retrieval hybrid` 只切换运行时配置，不安装模型，默认保持 `legacy`；`status` 只读地输出模式、校准原因、条目计数、向量覆盖率与容量饱和标记，不输出正文或 hint，也不会因为查看状态而启动编码器。
