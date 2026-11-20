@@ -303,6 +303,7 @@ ZincNya_bot/
 │   ├── fileSender.py               # 智能文件发送（自动分卷）
 │   ├── stickerDownloader.py        # 表情包下载与格式转换
 │   ├── memoryMonitor.py            # 内存监控后台任务（告警 / 拦截 / 任务中止）
+│   ├── diskMonitor.py              # 磁盘空间监控后台任务（低空间告警）
 │   ├── bookSearchAPI.py            # Open Library API 封装
 │   ├── newsAPI.py                  # 新闻抓取 API 封装（先咕着喵）
 │   ├── markdownToHtml.py           # Markdown → Telegram HTML 转换工具

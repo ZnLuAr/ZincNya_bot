@@ -64,6 +64,11 @@ MEMORY_WARNING_THRESHOLD_MB = 300     # 告警阈值（MB）：低于此值通�
 MEMORY_ALERT_COOLDOWN = 300           # 告警冷却（秒）
 MEMORY_GATE_THRESHOLD_MB = 200        # 拦截阈值（MB）：低于此值拒绝新任务
 
+DISK_MONITOR_INTERVAL = 600                     # 磁盘监控间隔（秒）
+DISK_WARNING_THRESHOLD_BYTES = 2 * 1024 ** 3    # 磁盘告警阈值（字节）：可用空间低于 2GiB 且低于比例阈值才告警
+DISK_WARNING_THRESHOLD_RATIO = 0.10             # 磁盘告警阈值（比例）：可用空间低于总容量 10% 且低于字节阈值才告警
+DISK_ALERT_COOLDOWN = 3600                      # 磁盘告警冷却（秒）
+
 
 
 
