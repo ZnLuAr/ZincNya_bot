@@ -7,6 +7,9 @@ LLM 配置管理：
     - 加载 prompts.json（不存在或解析失败时 fallback 到内嵌的"褪色"占位 prompt）
 
 settable 配置都会通过 _setConfig 加锁串行写盘（read-modify-write 安全）。
+llmConfig.json 经共享缓存读取（utils/core/fileCache.py 的 CachedFile）：取值
+不重复解析文件，外部修改由文件版本检测（mtime/size）或 TTL 强制刷新可见，
+保存成功即发布新缓存。
 """
 
 import os
@@ -22,6 +25,8 @@ from config import (
     LLM_MEMORY_SELECTOR_MAX_SECONDS,
     PROJECT_ROOT,
 )
+
+from utils.core.fileCache import CachedFile
 
 
 
@@ -71,36 +76,55 @@ _DEFAULT_CONFIG = {
 
 
 
-def loadLLMConfig() -> dict:
-    """加载 LLM 配置，失败时返回默认值"""
+def _loadConfigFile(filePath: str) -> dict:
+    """读配置文件并与默认值合并；文件缺失或解析失败时回退默认值。
+
+    解析失败返回默认值而不抛出：损坏期间调用方仍能拿到可用配置；
+    文件修复后经版本变化或 TTL 强制刷新重新加载，不会被一次失败长期掩盖。
+    """
     try:
-        if os.path.exists(LLM_CONFIG_PATH):
-            with open(LLM_CONFIG_PATH, "r", encoding="utf-8") as f:
-                return _DEFAULT_CONFIG | json.load(f)
+        with open(filePath, "r", encoding="utf-8") as f:
+            return _DEFAULT_CONFIG | json.load(f)
     except (json.JSONDecodeError, OSError):
-        pass
-    return _DEFAULT_CONFIG.copy()
+        return _DEFAULT_CONFIG.copy()
 
 
-def saveLLMConfig(config: dict) -> bool:
-    """
-    保存 LLM 配置到文件，失败时返回 False
-
-    使用 tmpfile + os.replace 原子写：避免崩溃 / 并发时出现半截文件。
-    """
-    tmpPath = LLM_CONFIG_PATH + ".tmp"
+def _saveConfigFile(filePath: str, config: dict) -> None:
+    """原子写配置文件（tmpfile + os.replace）；失败清理临时文件后向上抛。"""
+    tmpPath = filePath + ".tmp"
     try:
         with open(tmpPath, "w", encoding="utf-8") as f:
             json.dump(config, f, ensure_ascii=False, indent=4)
-        os.replace(tmpPath, LLM_CONFIG_PATH)
-        return True
-    except OSError as e:
-        from utils.core.stateManager import safePrint
-        safePrint(f"[LLM] 配置保存失败：{e}")
+        os.replace(tmpPath, filePath)
+    except OSError:
         try:
             os.remove(tmpPath)
         except OSError:
             pass
+        raise
+
+
+_configCache = CachedFile(LLM_CONFIG_PATH, _loadConfigFile, _saveConfigFile)
+
+
+def loadLLMConfig() -> dict:
+    """加载 LLM 配置（共享缓存，返回副本；解析失败回退默认值）"""
+    return _configCache.get()
+
+
+def saveLLMConfig(config: dict) -> bool:
+    """
+    保存 LLM 配置并发布缓存，失败时返回 False（缓存保持旧值）
+
+    tmpfile + os.replace 原子写：避免崩溃 / 并发时出现半截文件；
+    仅写盘成功后才更新缓存，后续读取立即看到新值。
+    """
+    try:
+        _configCache.set(config)
+        return True
+    except OSError as e:
+        from utils.core.stateManager import safePrint
+        safePrint(f"[LLM] 配置保存失败：{e}")
         return False
 
 

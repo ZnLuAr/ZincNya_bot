@@ -5,7 +5,7 @@ utils/core/fileCache.py
 
 特性：
 - TTL（生存时间）过期机制
-- 文件修改时间跟踪（自动检测外部修改）
+- 文件版本跟踪（修改时间与大小，自动检测外部修改、替换、回退与删除）
 - 线程安全的读写操作
 - 延迟加载（首次访问时才加载）
 - 统计数据跟踪（命中率监控）
@@ -68,12 +68,21 @@ class CachedFile(Generic[T]):
 
         self._cache: Optional[T] = None
         self._cachedAt: float = 0
-        self._fileMtime: float = 0
+        self._fileVersion: tuple[float, int] = (0, 0)
         self._lock = threading.RLock()
 
         # 统计数据
         self.hits = 0
         self.misses = 0
+
+
+    def _statVersion(self) -> tuple[float, int]:
+        """读文件版本 (mtime, size)；文件不存在时为 (0, 0)，与任何已加载版本不等。"""
+        try:
+            stat = self.filePath.stat()
+            return (stat.st_mtime, stat.st_size)
+        except FileNotFoundError:
+            return (0, 0)
 
 
     def get(self) -> T:
@@ -83,30 +92,26 @@ class CachedFile(Generic[T]):
         缓存失效条件：
         1. 缓存为空（首次访问）
         2. TTL 过期
-        3. 文件被外部修改
+        3. 文件版本变化（外部修改、替换、时间戳回退或删除——mtime 变大检测不出后三种）
 
-        返回深拷贝，防止调用者修改缓存
+        loader 抛异常时不更新缓存并向上传播（失败的结果不缓存，下次重新尝试）；
+        正常时返回深拷贝，防止调用者修改缓存
         """
         with self._lock:
             now = time.time()
-
-            # 检查文件是否被外部修改
-            try:
-                currentMtime = self.filePath.stat().st_mtime
-            except FileNotFoundError:
-                currentMtime = 0
+            currentVersion = self._statVersion()
 
             # 判断是否需要重新加载
             shouldReload = (
                 self._cache is None or
                 (now - self._cachedAt) > self.ttl or
-                currentMtime > self._fileMtime
+                currentVersion != self._fileVersion
             )
 
             if shouldReload:
                 self._cache = self.loader(str(self.filePath))
                 self._cachedAt = now
-                self._fileMtime = currentMtime
+                self._fileVersion = currentVersion
                 self.misses += 1
             else:
                 self.hits += 1
@@ -122,15 +127,11 @@ class CachedFile(Generic[T]):
         传入数据会被深拷贝，防止调用者后续修改影响缓存
         """
         with self._lock:
+            # saver 失败抛异常时缓存保持旧值（未落盘的新数据不发布）
             self.saver(str(self.filePath), data)
             self._cache = copy.deepcopy(data)
             self._cachedAt = time.time()
-
-            # 更新文件修改时间
-            try:
-                self._fileMtime = self.filePath.stat().st_mtime
-            except FileNotFoundError:
-                self._fileMtime = 0
+            self._fileVersion = self._statVersion()
 
 
     def invalidate(self):

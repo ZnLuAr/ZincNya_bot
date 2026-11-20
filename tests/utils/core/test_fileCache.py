@@ -7,11 +7,12 @@ CachedFile（utils/core/fileCache.py）缓存行为：TTL 过期 / 文件外部�
 """
 
 import json
+import os
 import time
 
 import pytest
 
-from utils.core.fileCache import CachedFile
+from utils.core.fileCache import CachedFile, _loadJson
 
 
 
@@ -67,13 +68,44 @@ class TestTTLExpiry:
 
 
 
-class TestMtimeInvalidation:
+class TestVersionInvalidation:
     def test_external_modification_reloads(self, tmp_path):
-        """文件被外部修改（mtime 变新）→ 即使 TTL 未到也重载"""
+        """文件被外部修改（版本变化）→ 即使 TTL 未到也重载"""
         cache, p = _makeCache(tmp_path, ttl=60)
         assert cache.get() == {"v": 1}
         p.write_text(json.dumps({"v": 99}), encoding="utf-8")
         assert cache.get() == {"v": 99}
+
+    def test_mtime_regression_reloads(self, tmp_path):
+        """时间戳回退（文件被替换成时间戳更早的副本）→ 版本不等也重载"""
+        cache, p = _makeCache(tmp_path, ttl=60)
+        assert cache.get() == {"v": 1}
+        p.write_text(json.dumps({"v": 99}), encoding="utf-8")
+        older = time.time() - 3600
+        os.utime(p, (older, older))
+        assert cache.get() == {"v": 99}
+
+    def test_same_mtime_different_size_reloads(self, tmp_path):
+        """mtime 压回相同但文件大小变了（同时间戳替换）→ 仅靠 mtime 变大检测不出"""
+        cache, p = _makeCache(tmp_path, ttl=60)
+        fixed = time.time()
+        os.utime(p, (fixed, fixed))
+        assert cache.get() == {"v": 1}
+        p.write_text(json.dumps({"v": 99, "extra": "padding"}), encoding="utf-8")
+        os.utime(p, (fixed, fixed))
+        assert cache.get() == {"v": 99, "extra": "padding"}
+
+    def test_deleted_file_reloads(self, tmp_path):
+        """文件被删除 → 版本变为 (0,0) 触发重载，_loadJson 容错回空结构"""
+        p = tmp_path / "data.json"
+        p.write_text(json.dumps({"v": 1}), encoding="utf-8")
+        cache = CachedFile(str(p), loader=_loadJson, saver=lambda fp, d: None, ttl=60)
+        assert cache.get() == {"v": 1}
+
+        p.unlink()
+
+        assert cache.get() == {}
+        assert cache.misses == 2
 
 
 

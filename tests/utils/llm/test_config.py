@@ -1,16 +1,23 @@
 """
 tests/utils/llm/test_config.py
 
-测试 utils/llm/config.py
+测试 utils/llm/config.py：配置缓存行为（命中不重读文件、外部修改经文件版本
+检测可见、解析失败回退默认值、保存成功即发布 / 失败不发布）与各 setter 的校验。
 """
 
-import pytest
+import os
 import json
 from unittest.mock import patch, mock_open
+
+import pytest
+
+from utils.core.fileCache import CachedFile
+from utils.llm import config as configModule
 from utils.llm.config import (
     getMemorySelectorSettings,
     loadLLMConfig,
     saveLLMConfig,
+    _DEFAULT_CONFIG,
     _normalizeGroupTriggerKeyword,
     setAutoMode,
     setGroupTriggerKeywords,
@@ -18,7 +25,29 @@ from utils.llm.config import (
     removeGroupTriggerKeyword,
     setKnowledgeMaxResults,
     setKnowledgeMinScore,
+    setLLMEnabled,
 )
+
+
+@pytest.fixture
+def configEnv(tmp_path, monkeypatch):
+    """把模块级配置缓存指到临时文件，隔离项目真实的 llmConfig.json。
+
+    缓存实例在模块加载时绑定了路径，patch LLM_CONFIG_PATH 不生效，
+    必须整体替换缓存实例。
+    """
+    monkeypatch.setattr("utils.core.stateManager.safePrint", lambda *_: None)
+    path = str(tmp_path / "llmConfig.json")
+    monkeypatch.setattr(
+        configModule, "_configCache",
+        CachedFile(path, configModule._loadConfigFile, configModule._saveConfigFile),
+    )
+    return path
+
+
+def _writeConfig(path: str, payload: dict) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("key,value", [
@@ -62,84 +91,93 @@ def test_memorySelectorMessagesRequiresExplicitProtocolWithoutChangingModelDefau
 
 
 # ============================================================================
-# loadLLMConfig() 测试
+# 配置缓存（loadLLMConfig / saveLLMConfig）测试
 # ============================================================================
 
-def test_load_llm_config_file_exists(tmp_path):
-    """配置文件存在时加载"""
-    config_file = tmp_path / "llmConfig.json"
-    config_data = {"enabled": True, "model": "test-model"}
-    config_file.write_text(json.dumps(config_data), encoding="utf-8")
-
-    with patch("utils.llm.config.LLM_CONFIG_PATH", str(config_file)):
-        result = loadLLMConfig()
-        assert result["enabled"] is True
-        assert result["model"] == "test-model"
-
-
-def test_load_llm_config_file_not_exists(tmp_path):
+def test_missingFileFallsBackToDefaults(configEnv):
     """配置文件不存在时返回默认值"""
-    config_file = tmp_path / "nonexistent.json"
-
-    with patch("utils.llm.config.LLM_CONFIG_PATH", str(config_file)):
-        result = loadLLMConfig()
-        assert result["enabled"] is False  # 默认值
-        assert "model" in result
+    assert loadLLMConfig() == _DEFAULT_CONFIG
 
 
-def test_load_llm_config_invalid_json(tmp_path):
-    """配置文件损坏时返回默认值"""
-    config_file = tmp_path / "llmConfig.json"
-    config_file.write_text("invalid json {", encoding="utf-8")
+def test_fileMergesOverDefaults(configEnv):
+    """文件里的值覆盖同名默认值，其余键由默认值补齐"""
+    _writeConfig(configEnv, {"enabled": False})
 
-    with patch("utils.llm.config.LLM_CONFIG_PATH", str(config_file)):
-        result = loadLLMConfig()
-        assert result["enabled"] is False  # 默认值
+    loaded = loadLLMConfig()
 
-
-def test_load_llm_config_merge_defaults(tmp_path):
-    """部分配置时与默认值合并"""
-    config_file = tmp_path / "llmConfig.json"
-    config_data = {"enabled": True}  # 只有一个字段
-    config_file.write_text(json.dumps(config_data), encoding="utf-8")
-
-    with patch("utils.llm.config.LLM_CONFIG_PATH", str(config_file)):
-        result = loadLLMConfig()
-        assert result["enabled"] is True
-        assert "model" in result  # 默认值存在
+    assert loaded["enabled"] is False
+    assert loaded == _DEFAULT_CONFIG | {"enabled": False}
 
 
-# ============================================================================
-# saveLLMConfig() 测试
-# ============================================================================
+def test_cacheHitKeepsStaleValueUntilVersionChanges(configEnv):
+    """TTL 内且版本未变时命中缓存：同长度改写并把时间戳压回，读到的仍是旧值。"""
+    _writeConfig(configEnv, {"model": "aaa"})
+    assert loadLLMConfig()["model"] == "aaa"
 
-def test_save_llm_config_success(tmp_path):
-    """成功保存配置"""
-    config_file = tmp_path / "llmConfig.json"
-    config_data = {"enabled": True, "model": "test-model"}
+    fixed = os.stat(configEnv).st_mtime
+    _writeConfig(configEnv, {"model": "bbb"})
+    os.utime(configEnv, (fixed, fixed))
 
-    with patch("utils.llm.config.LLM_CONFIG_PATH", str(config_file)):
-        result = saveLLMConfig(config_data)
-        assert result is True
-        assert config_file.exists()
-
-        # 验证内容
-        saved = json.loads(config_file.read_text(encoding="utf-8"))
-        assert saved["enabled"] is True
-        assert saved["model"] == "test-model"
+    assert loadLLMConfig()["model"] == "aaa"
 
 
-def test_save_llm_config_atomic_write(tmp_path):
-    """原子写（tmpfile + replace）"""
-    config_file = tmp_path / "llmConfig.json"
-    config_data = {"enabled": True}
+def test_externalEditBecomesVisible(configEnv):
+    _writeConfig(configEnv, {"model": "m1"})
+    assert loadLLMConfig()["model"] == "m1"
 
-    with patch("utils.llm.config.LLM_CONFIG_PATH", str(config_file)):
-        saveLLMConfig(config_data)
+    # 用不同长度的值确保版本（mtime/size）必然变化：同长度改写若落在同一
+    # 时间戳粒度内是设计允许的 TTL 内盲区，不在此断言
+    _writeConfig(configEnv, {"model": "model-two"})
 
-        # 临时文件应该被清理
-        tmp_file = tmp_path / "llmConfig.json.tmp"
-        assert not tmp_file.exists()
+    assert loadLLMConfig()["model"] == "model-two"
+
+
+def test_corruptFileFallsBackAndRecovers(configEnv):
+    """坏 JSON 期间回退默认值；文件修复后经版本变化重新加载，不被一次失败掩盖。"""
+    with open(configEnv, "w", encoding="utf-8") as f:
+        f.write("{oops")
+    assert loadLLMConfig() == _DEFAULT_CONFIG
+
+    _writeConfig(configEnv, {"model": "fixed"})
+
+    assert loadLLMConfig()["model"] == "fixed"
+
+
+def test_savePublishesImmediately(configEnv):
+    _writeConfig(configEnv, {"model": "old"})
+    assert loadLLMConfig()["model"] == "old"
+
+    assert saveLLMConfig({**_DEFAULT_CONFIG, "model": "new"}) is True
+    # 保存成功即发布：无需文件版本变化，下一次读取就是新值
+    assert loadLLMConfig()["model"] == "new"
+    # tmpfile + replace 原子写：临时文件不残留，落盘内容与传入一致
+    assert not os.path.exists(configEnv + ".tmp")
+    with open(configEnv, "r", encoding="utf-8") as f:
+        assert json.load(f)["model"] == "new"
+
+
+def test_saveFailureKeepsOldValueAndCleansTmp(configEnv, monkeypatch):
+    _writeConfig(configEnv, {"model": "old"})
+    assert loadLLMConfig()["model"] == "old"
+
+    def _replaceFails(*args, **kwargs):
+        raise OSError("target locked")
+
+    monkeypatch.setattr("utils.llm.config.os.replace", _replaceFails)
+
+    assert saveLLMConfig({**_DEFAULT_CONFIG, "model": "broken"}) is False
+    # 写盘失败不发布：缓存保持旧值，调用方也没有被告知成功
+    assert loadLLMConfig()["model"] == "old"
+    assert not os.path.exists(configEnv + ".tmp")
+
+
+def test_setConfigRoundTripThroughCache(configEnv):
+    setLLMEnabled(False)
+
+    assert loadLLMConfig()["enabled"] is False
+    # 落盘内容与缓存一致（读回走文件，验证真实写入）
+    with open(configEnv, "r", encoding="utf-8") as f:
+        assert json.load(f)["enabled"] is False
 
 
 # ============================================================================
