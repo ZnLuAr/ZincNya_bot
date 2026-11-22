@@ -76,11 +76,14 @@ class OperationResult:
     能力交回的实际结果。
 
     modelText 在下一次调用时交给模型；display 给 ops 看，留空时展示 modelText。
+    chatRowID 是发言落进聊天库的记录 ID（仅发言类操作有值）——补新流程按它
+    跳过已呈现的发言，避免同一条话在操作记录和聊天补入里出现两次。
     """
 
     status: OperationStatus
     modelText: str = ""
     display: str = ""
+    chatRowID: int | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

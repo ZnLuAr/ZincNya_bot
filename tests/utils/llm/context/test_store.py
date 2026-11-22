@@ -176,6 +176,97 @@ async def test_ForkExecutingSnapshotRemainsIndependent(storeEnv):
     assert (await store.readRecords(childID))[0]["status"] == "executing"
 
 
+async def test_ChatSyncStartsAtZeroAndAdvancesMonotonically(storeEnv):
+    """接入位置默认 0（未接入）；推进单调只进不退，未知上下文拒绝推进"""
+    store, _, _ = storeEnv
+    contextID = await store.createContext("-100")
+    assert await store.readChatSyncID(contextID) == 0
+
+    assert await store.advanceChatSync(contextID, 5) is True
+    assert await store.readChatSyncID(contextID) == 5
+    # 更小的位置不回退；同值推进是幂等无害写
+    assert await store.advanceChatSync(contextID, 3) is True
+    assert await store.readChatSyncID(contextID) == 5
+    assert await store.advanceChatSync(contextID, 5) is True
+    assert await store.readChatSyncID(contextID) == 5
+
+    assert await store.advanceChatSync("missing-context", 1) is False
+
+
+@pytest.mark.parametrize("badPosition", [-1, 1.5, "3", None])
+async def test_AdvanceChatSyncRejectsInvalidPositionsWithoutPausing(storeEnv, badPosition):
+    store, _, _ = storeEnv
+    contextID = await store.createContext("-100")
+    with pytest.raises(ContextStorageError):
+        await store.advanceChatSync(contextID, badPosition)
+    store.requireWritable()
+
+
+async def test_ForkInheritsChatSyncPosition(storeEnv):
+    """分叉继承父上下文的接入位置——父任务已补入过的消息不重补"""
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    await store.beginOperation(contextID, taskID, 1, "first", {})
+    await store.finishOperation(contextID, taskID, 1, "done", {})
+    assert await store.advanceChatSync(contextID, 12) is True
+
+    forkID = await store.forkContext(contextID, taskID, 1)
+    assert await store.readChatSyncID(forkID) == 12
+    # 分叉后父上下文再推进不影响子上下文
+    assert await store.advanceChatSync(contextID, 30) is True
+    assert await store.readChatSyncID(forkID) == 12
+
+
+async def test_CreateTaskStoresRequestMetadataEncrypted(storeEnv):
+    """请求记录随任务创建写入加密 metadata 列；无 metadata 时仍写空对象"""
+    import json
+
+    store, db, path = storeEnv
+    contextID = await store.createContext("-100")
+    await store.createTask(contextID, "t-with", metadata={
+        "chatID": "-100", "request": "保密请求正文甲乙丙", "at": 1769000000.0,
+    })
+    await store.createTask(contextID, "t-without")
+
+    rows = {row["taskID"]: row for row in await queryRows(db, "SELECT * FROM tasks")}
+    assert isinstance(rows["t-with"]["metadata"], bytes)
+    assert "保密请求正文甲乙丙".encode() not in rows["t-with"]["metadata"]
+    for source in path.parent.glob("contexts.db*"):
+        assert "保密请求正文甲乙丙".encode() not in source.read_bytes()
+
+    # 解密往返：请求记录可还原（当前无读取方，这里锁住写入格式）
+    from utils.core.crypto import decryptText
+    restored = json.loads(decryptText(rows["t-with"]["metadata"]))
+    assert restored["request"] == "保密请求正文甲乙丙"
+    assert json.loads(decryptText(rows["t-without"]["metadata"])) == {}
+
+
+async def test_InitializeMigratesLegacyContextsWithoutChatSyncID(tmp_path, monkeypatch):
+    """旧库 contexts 表没有 chatSyncID 列：初始化补列，默认 0，原行保留"""
+    monkeypatch.setattr(crypto, "_fernetCache", Fernet(Fernet.generate_key()))
+    monkeypatch.setattr("utils.core.database.getResourceManager", lambda: MagicMock())
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE contexts (
+            contextID TEXT PRIMARY KEY,
+            chatID TEXT NOT NULL,
+            parentContextID TEXT,
+            parentPosition INTEGER,
+            lastActivity REAL NOT NULL
+        )""")
+        conn.execute(
+            "INSERT INTO contexts VALUES ('legacy-ctx', '-100', NULL, NULL, 100.0)",
+        )
+        conn.commit()
+
+    store = ContextStore(Database(str(path), "LegacyContextStore"))
+    await store.initialize()
+
+    assert await store.readChatSyncID("legacy-ctx") == 0
+    assert await store.advanceChatSync("legacy-ctx", 4) is True
+    assert await store.readChatSyncID("legacy-ctx") == 4
+
+
 @pytest.mark.parametrize("operationIndex", [0, -1, 1, 100, True, "1"])
 async def test_ForkRejectsInvalidOrUnknownOperationWithoutPausing(storeEnv, operationIndex):
     """非法序号与不存在的操作（含空上下文）都拒绝，存储不进入暂停态"""

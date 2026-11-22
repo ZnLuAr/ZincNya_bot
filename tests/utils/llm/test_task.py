@@ -125,6 +125,9 @@ def modelEnv(monkeypatch, contextStore):
     monkeypatch.setattr(taskModule, "requestModelOutput", _requestModelOutput)
     monkeypatch.setattr(taskModule, "listCapabilities", lambda: [])
     monkeypatch.setattr(taskModule, "logSystemEvent", env.log)
+    # 聊天补入读取隔离为「无积压」：不碰真聊天库；补入行为由专门用例覆写此 mock
+    env.syncFetch = AsyncMock(return_value=([], 0, 0))
+    monkeypatch.setattr(taskModule, "loadMessagesSince", env.syncFetch)
     monkeypatch.setattr("utils.llm.operation.loop.logSystemEvent", AsyncMock())
     return env
 
@@ -604,17 +607,188 @@ async def test_runRequestInjectsPersistedHistoryIntoModelInput(modelEnv, context
 
 async def test_runRequestHistoryReadFailureDegradesToNoBlock(modelEnv, contextStore, monkeypatch):
     """历史读取失败不阻断任务：按无历史继续，扩展块保持请求原样并记 WARNING。"""
-    from utils.llm.context import journal as journalModule
+    from utils.llm import task as taskModule
 
     historyLog = AsyncMock()
-    monkeypatch.setattr(journalModule, "logSystemEvent", historyLog)
+    monkeypatch.setattr(taskModule, "logSystemEvent", historyLog)
     monkeypatch.setattr(contextStore, "readRecords", AsyncMock(side_effect=OSError("unreadable")))
 
     outcome = await runRequest(_request(includeContext=True), capabilities=[])
 
     assert outcome.status == TaskStatus.COMPLETED
     assert modelEnv.prepare.await_args.kwargs["extraBlocks"] == [(1, "扩展", "扩展内容")]
-    historyLog.assert_awaited_once()
+    # task 命名空间还会记「任务开始」等正常日志；这里只认降级 WARNING 恰好一条
+    degradations = [
+        call for call in historyLog.await_args_list
+        if "历史读取失败" in call.args[0]
+    ]
+    assert len(degradations) == 1
+
+
+
+# --- 原聊天按位置补新 ---
+
+def _chatSyncMessage(content):
+    from datetime import datetime
+    return {
+        "id": 9, "telegramMessageID": 77, "direction": "incoming",
+        "sender": "alice", "content": content,
+        "timestamp": datetime(2026, 10, 25, 12, 0, 0),
+    }
+
+
+async def test_runRequestFetchesChatSyncWindowIntoAppendix(modelEnv, contextStore):
+    """首补：新上下文从 0 取最近窗口，触发消息按 tgID 排除，取后推进位置"""
+    modelEnv.syncFetch.side_effect = None
+    modelEnv.syncFetch.return_value = ([_chatSyncMessage("中途插话")], 0, 9)
+
+    outcome = await runRequest(_request(includeContext=True), capabilities=[])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    modelEnv.syncFetch.assert_awaited_once_with(
+        "100", 0, 30,
+        excludeTelegramIDs=(7,), excludeRowIDs=[],
+    )
+    assert "<RECENT_CHAT_HISTORY>" in modelEnv.requests[0].appendix
+    assert "中途插话" in modelEnv.requests[0].appendix
+    assert await contextStore.readChatSyncID(outcome.contextID) == 9
+
+
+async def test_runRequestSkipsChatSyncWhenNoBacklog(modelEnv):
+    """无积压：不追加补入块，位置保持不动"""
+    modelEnv.syncFetch.return_value = ([], 0, 0)
+
+    outcome = await runRequest(_request(includeContext=True), capabilities=[])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert "<RECENT_CHAT_HISTORY>" not in modelEnv.requests[0].appendix
+
+
+async def test_runRequestAdvancesChatSyncBetweenModelCalls(modelEnv, contextStore):
+    """续补：两次调用各补一段，第二次从第一次覆盖的位置起读"""
+    modelEnv.outputs = [
+        _batch({"op": "probe", "value": "一"}, end=False),
+        _batch(),
+    ]
+    modelEnv.syncFetch.side_effect = [
+        ([_chatSyncMessage("第一段")], 0, 3),
+        ([_chatSyncMessage("第二段")], 0, 5),
+    ]
+    handled = []
+
+    outcome = await runRequest(
+        _request(includeContext=True), capabilities=[_probeCapability("probe", handled)],
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert modelEnv.syncFetch.await_args_list[0].args[1] == 0
+    assert modelEnv.syncFetch.await_args_list[1].args[1] == 3
+    assert "第一段" in modelEnv.requests[0].appendix
+    assert "第二段" in modelEnv.requests[1].appendix
+    assert await contextStore.readChatSyncID(outcome.contextID) == 5
+
+
+async def test_runRequestExcludesLiveSentMessageFromChatSync(modelEnv):
+    """任务运行中已发送的发言按记录 ID 排除，下轮补入不再重复呈现"""
+    async def _validate(args, task):
+        return None
+
+    async def _handle(operation, task):
+        return OperationResult(status=OperationStatus.DONE, modelText="已发送", chatRowID=5)
+
+    sentCapability = Capability(
+        name="probe", describe=lambda task: "【probe】", validate=_validate, handle=_handle,
+    )
+    modelEnv.outputs = [
+        _batch({"op": "probe", "value": "一"}, end=False),
+        _batch(),
+    ]
+
+    outcome = await runRequest(_request(includeContext=True), capabilities=[sentCapability])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert modelEnv.syncFetch.await_args_list[0].kwargs["excludeRowIDs"] == []
+    assert modelEnv.syncFetch.await_args_list[1].kwargs["excludeRowIDs"] == [5]
+
+
+async def test_runRequestDropsSyncBlockWhenPositionCannotAdvance(modelEnv, contextStore, monkeypatch):
+    """位置推进失败丢弃本块：本轮不补，下轮从原位置重读（宁晚勿重）"""
+    modelEnv.syncFetch.return_value = ([_chatSyncMessage("插话")], 0, 9)
+    monkeypatch.setattr(contextStore, "advanceChatSync", AsyncMock(return_value=False))
+
+    outcome = await runRequest(_request(includeContext=True), capabilities=[])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert "<RECENT_CHAT_HISTORY>" not in modelEnv.requests[0].appendix
+    assert await contextStore.readChatSyncID(outcome.contextID) == 0
+
+
+async def test_runRequestChatSyncFailureDegradesToEmptyBlock(modelEnv, monkeypatch):
+    """补入读取故障降级为空块并记 WARNING，不阻断模型调用"""
+    modelEnv.syncFetch.side_effect = OSError("chat history unreadable")
+
+    outcome = await runRequest(_request(includeContext=True), capabilities=[])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert "<RECENT_CHAT_HISTORY>" not in modelEnv.requests[0].appendix
+    degradations = [
+        call for call in modelEnv.log.await_args_list
+        if "补入失败" in call.args[0]
+    ]
+    assert len(degradations) == 1
+
+
+async def test_runRequestSkipsChatSyncForIndependentContext(modelEnv):
+    """独立上下文（includeContext=False）不接补入"""
+    outcome = await runRequest(_request(includeContext=False), capabilities=[])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    modelEnv.syncFetch.assert_not_awaited()
+
+
+async def test_runRequestForkKeepsInheritedChatSyncPosition(modelEnv, contextStore):
+    """分叉继承父上下文的接入位置：父任务补过的消息不重补"""
+    handled = []
+    modelEnv.outputs = [
+        _batch({"op": "probe", "value": "一"}, end=False),
+        _batch(),
+    ]
+    modelEnv.syncFetch.side_effect = [([_chatSyncMessage("父任务期间")], 0, 9)]
+    parent = await runRequest(
+        _request(includeContext=True), capabilities=[_probeCapability("probe", handled)],
+    )
+    assert parent.status == TaskStatus.COMPLETED
+    assert await contextStore.readChatSyncID(parent.contextID) == 9
+
+    modelEnv.syncFetch.reset_mock()
+    modelEnv.syncFetch.side_effect = [([], 0, 9)]
+    outcome = await runRequest(
+        _request(includeContext=True), capabilities=[],
+        fork=_forkStart(parent.contextID, sourceTaskID=parent.taskID),
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert modelEnv.syncFetch.await_args_list[0].args[1] == 9    # 从继承位置续读
+    assert await contextStore.readChatSyncID(outcome.contextID) == 9
+
+
+async def test_runRequestStoresRequestMetadataEncrypted(modelEnv, contextStore):
+    """请求记录随任务创建写入加密 metadata 列，可解密还原触发请求"""
+    import json
+    from utils.core.crypto import decryptText
+
+    outcome = await runRequest(_request(includeContext=True), capabilities=[])
+
+    row = await contextStore._db.run(lambda conn: conn.execute(
+        "SELECT metadata FROM tasks WHERE taskID=?", (outcome.taskID,),
+    ).fetchone())
+    assert isinstance(row[0], bytes)
+    metadata = json.loads(decryptText(row[0]))
+    assert metadata["chatID"] == "100"
+    assert metadata["userID"] == 42
+    assert metadata["triggerMessageID"] == 7
+    assert "当前问题" in metadata["request"]
+    assert metadata["includeContext"] is True
 
 
 # --- 分叉重试（fork 模式） ---

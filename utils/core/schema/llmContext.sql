@@ -1,9 +1,13 @@
 -- 工作上下文与聊天当前指向。lastActivity 使用 Unix 秒时间戳。
+-- chatSyncID 是聊天库（chatHistory.db messages.id）的接入位置：该位置之前的
+-- 原聊天消息已经接入过模型输入，不再重复补入；0 表示尚未接入。
+-- 旧库迁移由 utils/llm/context/store.py 在初始化时补列。
 CREATE TABLE IF NOT EXISTS contexts (
     contextID TEXT PRIMARY KEY,
     chatID TEXT NOT NULL,
     parentContextID TEXT,
     parentPosition INTEGER,
+    chatSyncID INTEGER NOT NULL DEFAULT 0,
     lastActivity REAL NOT NULL
 );
 

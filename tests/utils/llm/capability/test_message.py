@@ -93,8 +93,8 @@ def reviewQueue(monkeypatch):
 
 @pytest.fixture
 def sendReply(monkeypatch):
-    """把直接发送用的 sendLLMReply 换成假的。"""
-    mock = AsyncMock()
+    """把直接发送用的 sendLLMReply 换成假的；返回聊天库记录 ID（int | None 语义）。"""
+    mock = AsyncMock(return_value=101)
     monkeypatch.setattr("utils.llm.capability.message.sendLLMReply", mock)
     return mock
 
@@ -457,7 +457,9 @@ class TestDeliverMessage:
             _REPLY_TEXT, request=_request(), bot=bot, botData=botData, autoMode="on", opsList=["111"],
         )
 
-        assert result == _DONE_RESULT
+        assert result == OperationResult(
+            status=OperationStatus.DONE, modelText="已发送", chatRowID=101,
+        )
         sendReply.assert_awaited_once_with(
             bot=bot,
             chatID=_CHAT_ID,

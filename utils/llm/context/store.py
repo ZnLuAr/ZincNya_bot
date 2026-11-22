@@ -157,7 +157,15 @@ class ContextStore:
 
             async def initializeStore():
                 schema = loadSchema("llmContext")
-                await asyncio.to_thread(self._db.initSchema, lambda conn: conn.executescript(schema))
+
+                def initSchema(conn):
+                    conn.executescript(schema)
+                    # executescript 不会给已有表补列；旧库在此迁移 chatSyncID
+                    columns = {row[1] for row in conn.execute("PRAGMA table_info(contexts)")}
+                    if columns and "chatSyncID" not in columns:
+                        conn.execute("ALTER TABLE contexts ADD COLUMN chatSyncID INTEGER NOT NULL DEFAULT 0")
+
+                await asyncio.to_thread(self._db.initSchema, initSchema)
 
                 def recover(conn):
                     self._transaction(conn)
@@ -218,8 +226,44 @@ class ContextStore:
         return await self._run(lambda: self._db.run(create), write=True)
 
 
-    async def createTask(self, contextID, taskID) -> None:
-        """绑定任务到上下文，并保存 running 初始状态。"""
+    async def readChatSyncID(self, contextID) -> int:
+        """读取聊天接入位置；上下文不存在或未接入返回 0。"""
+        def read(conn):
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT chatSyncID FROM contexts WHERE contextID=?", (contextID,),
+            ).fetchone()
+            return row["chatSyncID"] if row is not None else 0
+
+        return await self._db.run(read)
+
+
+    async def advanceChatSync(self, contextID, chatSyncID: int) -> bool:
+        """
+        推进聊天接入位置（单调，只前进不后退），供补新流程在读取窗口后调用。
+
+        上下文不存在返回 False；写入故障照常抛 ContextStorageError，调用方降级
+        记 WARNING（位置未推进，下轮会重复读取同一窗口——多呈现一次已见消息，
+        不是正确性故障）。
+        """
+        if type(chatSyncID) is not int or chatSyncID < 0:
+            raise _StateConflict("接入位置必须是非负整数")
+
+        def advance(conn):
+            self._transaction(conn)
+            if conn.execute("SELECT 1 FROM contexts WHERE contextID=?", (contextID,)).fetchone() is None:
+                return False
+            conn.execute(
+                "UPDATE contexts SET chatSyncID=? WHERE contextID=? AND chatSyncID<?",
+                (chatSyncID, contextID, chatSyncID),
+            )
+            return True
+
+        return await self._run(lambda: self._db.run(advance), write=True)
+
+
+    async def createTask(self, contextID, taskID, metadata: dict | None = None) -> None:
+        """绑定任务到上下文，并保存 running 初始状态与请求摘要（metadata）。"""
         def create(conn):
             self._transaction(conn)
             self._context(conn, contextID)
@@ -229,7 +273,7 @@ class ContextStore:
                 raise _StateConflict("任务已经存在")
             conn.execute(
                 "INSERT INTO tasks(taskID, contextID, status, metadata) VALUES (?, ?, 'running', ?)",
-                (taskID, contextID, self._encode({})),
+                (taskID, contextID, self._encode(metadata or {})),
             )
             self._touch(conn, contextID)
 
@@ -457,9 +501,11 @@ class ContextStore:
             for row in rows:
                 self._decode(row["content"])
             childID = str(uuid4())
+            # 分叉继承父上下文的聊天接入位置——已补入过的消息不重补。
             conn.execute(
-                "INSERT INTO contexts VALUES (?, ?, ?, ?, ?)",
-                (childID, parent["chatID"], contextID, position, time.time()),
+                "INSERT INTO contexts(contextID, chatID, parentContextID, parentPosition, chatSyncID, lastActivity)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (childID, parent["chatID"], contextID, position, parent["chatSyncID"], time.time()),
             )
             conn.execute(
                 "INSERT INTO records SELECT ?, position, taskID, operationIndex, kind, status, content, createdAt "

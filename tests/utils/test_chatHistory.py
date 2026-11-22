@@ -14,12 +14,13 @@ import asyncio
 import sqlite3
 from contextlib import closing
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from config import BOT_DISPLAY_NAME
 from utils import chatHistory
+from utils.core.crypto import getFernet
 from utils.chatHistory import (
     getMessageCount,
     getChatList,
@@ -118,7 +119,7 @@ class TestRecordBotMessage:
 
     async def test_bot_message_roundtrip(self, db):
         """recordBotMessage 落盘为 outgoing + BOT_DISPLAY_NAME，content 明文往返"""
-        assert await recordBotMessage("888", "锌酱的回复") is True
+        assert await recordBotMessage("888", "锌酱的回复") == 1    # 返回新增记录 ID
         history = await loadHistory("888")
         assert len(history) == 1
         assert history[0]["direction"] == "outgoing"
@@ -232,6 +233,121 @@ class TestDecryptFallback:
         conn.close()
         history = await loadHistory("555")
         assert [m["content"] for m in history] == ["好的消息"]    # 坏行被跳过，好行完好
+
+
+
+
+async def _syncSeed(db, chatID="900"):
+    """写入 5 条带 Telegram ID 的来信（tgID 11..15），返回它们的库记录"""
+    rows = []
+    for i in range(11, 16):
+        recordID = await recordIncomingMessage(
+            chatID, "alice", f"消息{i}", telegramMessageID=i,
+            timestamp=f"2026-10-25 12:00:{i:02d}",
+        )
+        rows.append(recordID)
+    return rows
+
+
+class TestLoadMessagesSince:
+
+    async def test_window_select_and_covered_share_one_snapshot(self, db, monkeypatch):
+        """COUNT/MAX/窗口 SELECT 共用一个读快照：语句间隙提交的新消息不进本窗口"""
+        rows = await _syncSeed(db)
+        topID = rows[-1]
+        injected = {"done": False}
+        realConnect = db._connect
+
+        def tracedConnect():
+            conn = realConnect()
+
+            def onStatement(sql):
+                # 在 MAX 已执行、窗口 SELECT 未执行之间，用独立连接提交一条新消息
+                if injected["done"] or "ORDER BY id DESC LIMIT" not in sql:
+                    return
+                injected["done"] = True
+                with closing(sqlite3.connect(str(db._dbPath))) as writer:
+                    writer.execute(
+                        "INSERT INTO messages(chat_id, direction, sender, content, telegram_message_id)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        ("900", "incoming", "alice",
+                         getFernet().encrypt("语句间隙提交".encode()), 99),
+                    )
+                    writer.commit()
+
+            conn.set_trace_callback(onStatement)
+            return conn
+
+        monkeypatch.setattr(db, "_connect", tracedConnect)
+        messages, omitted, covered = await chatHistory.loadMessagesSince("900", 0, 30)
+
+        assert injected["done"] is True
+        assert [m["content"] for m in messages] == [f"消息{i}" for i in range(11, 16)]
+        assert covered == topID    # 窗口口径不含语句间隙的提交，下轮从 topID 续读
+
+    async def test_no_position_returns_latest_window(self, db):
+        """afterID=0（尚未接入）：取最近 limit 条，超出的报省略条数"""
+        rows = await _syncSeed(db)
+        messages, omitted, covered = await chatHistory.loadMessagesSince("900", 0, 3)
+        assert [m["content"] for m in messages] == ["消息13", "消息14", "消息15"]
+        assert omitted == 2
+        assert covered == rows[-1]    # 窗口覆盖到的最大位置
+
+    async def test_after_position_returns_only_new(self, db):
+        """从接入位置续读：只取其后的新消息，升序返回"""
+        rows = await _syncSeed(db)
+        messages, omitted, covered = await chatHistory.loadMessagesSince("900", rows[2], 30)
+        assert [m["content"] for m in messages] == ["消息14", "消息15"]
+        assert omitted == 0
+        assert covered == rows[-1]
+
+    async def test_no_backlog_returns_empty_and_keeps_position(self, db):
+        """没有积压：空列表、位置原样返回"""
+        await _syncSeed(db)
+        _, _, topID = await chatHistory.loadMessagesSince("900", 0, 30)
+        messages, omitted, covered = await chatHistory.loadMessagesSince("900", topID, 30)
+        assert messages == []
+        assert omitted == 0
+        assert covered == topID
+
+    async def test_excludes_do_not_count_as_omitted_and_cover_includes_them(self, db):
+        """触发消息按 tgID、已关联发言按记录 ID 排除；不算省略，位置照常覆盖它们"""
+        rows = await _syncSeed(db)
+        messages, omitted, covered = await chatHistory.loadMessagesSince(
+            "900", rows[0], 30,
+            excludeTelegramIDs=(12,),
+            excludeRowIDs=(rows[3],),
+        )
+        assert [m["content"] for m in messages] == ["消息13", "消息15"]
+        assert omitted == 0
+        assert covered == rows[-1]    # 含被跳过的 12 号与 rows[3]
+
+    async def test_corrupt_row_skipped_but_counted_in_window(self, db):
+        """坏密文行不阻断补新：跳过该行，其余照常返回"""
+        import sqlite3
+        rows = await _syncSeed(db)
+        conn = sqlite3.connect(db._dbPath)
+        conn.execute(
+            "UPDATE messages SET content=? WHERE id=?",
+            (b"not-a-fernet-token", rows[1]),
+        )
+        conn.commit()
+        conn.close()
+        messages, _, covered = await chatHistory.loadMessagesSince("900", rows[0], 30)
+        assert [m["content"] for m in messages] == ["消息13", "消息14", "消息15"]
+        assert covered == rows[-1]
+
+    async def test_read_failure_degrades_to_no_progress(self, db, monkeypatch):
+        """读取故障按无新增处理：空列表、位置不推进"""
+        await _syncSeed(db)
+        async def brokenRun(*args, **kwargs):
+            raise OSError("unreadable")
+        monkeypatch.setattr(chatHistory.chatHistoryDB, "run", brokenRun)
+        with patch("utils.chatHistory.logSystemEvent", new_callable=AsyncMock):
+            messages, omitted, covered = await chatHistory.loadMessagesSince("900", 3, 30)
+        assert messages == []
+        assert omitted == 0
+        assert covered == 3
 
 
 

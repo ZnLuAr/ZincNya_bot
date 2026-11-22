@@ -10,6 +10,7 @@ utils/llm/task.py
 
 import asyncio
 import math
+import time
 import uuid
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -18,9 +19,11 @@ from config import (
     LLM_COMPACT_DEFAULT_CAPACITY_CHARS,
     LLM_COMPACT_KEEP_TAIL_RATIO,
     LLM_COMPACT_TRIGGER_RATIO,
+    LLM_MAX_CONTEXT_MESSAGES,
 )
 
 from utils.core.logger import logSystemEvent, LogLevel
+from utils.chatHistory import loadMessagesSince
 from utils.llm.capability import makeCollectingMemoryCapability, makeCollectingMessageCapability
 from utils.llm.client import ModelInput, appendToUserContent, prepareModelInput, requestModelOutput
 from utils.llm.config import getContextInputCapacityChars
@@ -28,7 +31,9 @@ from utils.llm.context.basis import registerTaskBasis
 from utils.llm.context.journal import (
     ContextJournal,
     buildHistoryBlock,
+    extractSentRowIDs,
     getContextStore,
+    renderChatSyncBlock,
     renderHistoryRecord,
 )
 from utils.llm.context.runtime import executionSlot, registerTask, unregisterTask
@@ -74,6 +79,9 @@ _COMPACT_SYSTEM_MESSAGES = [
     "直接输出摘要正文，不要开头客套，不要输出操作格式。",
 ]
 
+# 请求记录（tasks.metadata）里保存的请求正文截断长度
+_REQUEST_SNIPPET_LEN = 2000
+
 
 def _userContentTextLength(userContent: str | list) -> int:
     """估算 user 内容的文本长度；图片的 base64 载荷不计——压缩操作记录省不出图片的量。"""
@@ -83,6 +91,32 @@ def _userContentTextLength(userContent: str | list) -> int:
         len(item["text"]) for item in userContent
         if isinstance(item, dict) and item.get("type") == "text"
     )
+
+
+
+
+def _buildTaskMetadata(request: TaskRequest, task: TaskInfo, fork: ForkStart | None) -> dict:
+    """
+    构造请求记录：触发任务的原始请求摘要，随任务创建落进 tasks.metadata 加密列。
+
+    当前没有读取方，为事后诊断与未来检索保留——任务是异步执行的，出错时
+    只有从这里才能还原「当时用户要的是什么」。
+    """
+    metadata = {
+        "chatID": task.chatID,
+        "userID": request.userID,
+        "triggerMessageID": request.triggerMessageID,
+        "request": (request.userMessage or "")[:_REQUEST_SNIPPET_LEN],
+        "includeContext": request.includeContext,
+        "at": time.time(),
+    }
+    if fork is not None:
+        metadata["fork"] = {
+            "sourceTaskID": fork.sourceTaskID,
+            "sourceOperationIndex": fork.sourceOperationIndex,
+            "retryNote": fork.retryNote[:_REQUEST_SNIPPET_LEN],
+        }
+    return metadata
 
 
 def _makeCompactor(store, contextID: str, taskID: str, modelInput: ModelInput):
@@ -167,6 +201,50 @@ def _makeCompactor(store, contextID: str, taskID: str, modelInput: ModelInput):
     return SimpleNamespace(shouldCompact=shouldCompact, compact=compact)
 
 
+def _makeChatSyncFetcher(store, contextID: str, task, request, initialSentRowIDs, liveRecords):
+    """
+    构造聊天补入函数：
+    每次调用时，读取上次接入位置之后的聊天消息，再渲染成低信任块。
+
+    独立上下文不接补入（没有跨任务的聊天位置语义）。触发消息按 Telegram
+    消息 ID 排除（已在当前请求块里），已呈现的发言按记录 ID 排除——初始
+    排除集含前序与分叉继承的记录，liveRecords 是任务循环正在追加的同一个
+    列表，运行中新发的言实时并入。位置先推进再返回：推进失败丢弃本块，
+    下轮从原位置重读——宁可晚一轮补入，不冒同批消息重复呈现的险。任何
+    失败降级为空块，不阻断模型调用。
+    """
+
+    async def fetchChatSyncBlock() -> str:
+        if not request.includeContext:
+            return ""
+        try:
+            afterID = await store.readChatSyncID(contextID)
+            liveRowIDs = {
+                record.result.chatRowID for record in liveRecords
+                if record.result.chatRowID is not None
+            }
+            messages, omitted, covered = await loadMessagesSince(
+                task.chatID, afterID, LLM_MAX_CONTEXT_MESSAGES,
+                excludeTelegramIDs=(
+                    (request.triggerMessageID,) if request.triggerMessageID else ()
+                ),
+                excludeRowIDs=[*initialSentRowIDs, *liveRowIDs],
+            )
+            if covered > afterID and not await store.advanceChatSync(contextID, covered):
+                return ""
+            if not messages:
+                return ""
+            return renderChatSyncBlock(messages, omitted)
+        except Exception as e:
+            await logSystemEvent(
+                "LLM 原聊天补入失败", f"task={task.taskID}, context={contextID}",
+                LogLevel.WARNING, exception=e,
+            )
+            return ""
+
+    return fetchChatSyncBlock
+
+
 
 
 async def runRequest(
@@ -198,8 +276,9 @@ async def runRequest(
 
     每个请求建立工作上下文并保存执行前后的操作与结束状态；includeContext=True
     时共享聊天的当前上下文，同上下文的任务串行执行，前序任务的操作记录注入
-    模型输入。模型输入准备一次，循环内每次请求复用。输入、模型或存储失败记入
-    TaskOutcome（status=FAILED，error 为原异常）。
+    模型输入。模型输入准备一次，循环内每次请求复用；每次调用模型前从上下文的
+    聊天接入位置补入此后的原聊天消息（独立上下文不补）。输入、模型或存储失败
+    记入 TaskOutcome（status=FAILED，error 为原异常）。
     取消会等候数据库收尾再传播，返回结果携带 taskID 与 contextID。
     """
     # 身份来自入口校验过的请求，能力只认这里的 chatID / userID
@@ -256,14 +335,27 @@ async def runRequest(
                 taskID=task.taskID, contextID=contextID,
             )
 
+        # 补新排除集的初始部分：上下文里已通过发言操作呈现过的话（前序任务 /
+        # 分叉继承的父任务记录），不再以聊天消息形态重复出现。读取失败按无
+        # 历史降级（历史块与排除集共用这一次读取；多补一次只是冗余，不是错误）
         try:
-            await _createTaskRecord(store, contextID, task.taskID)
+            initialRows = await store.readRecords(contextID)
+        except Exception as e:
+            initialRows = []
+            await logSystemEvent(
+                "LLM 工作上下文历史读取失败", f"task={task.taskID}, context={contextID}",
+                LogLevel.WARNING, exception=e,
+            )
+        initialSentRowIDs = extractSentRowIDs(initialRows)
+
+        try:
+            await _createTaskRecord(store, contextID, task.taskID, _buildTaskMetadata(request, task, fork))
         except Exception as e:
             await logSystemEvent(
-                "LLM 工作上下文创建失败", f"task={task.taskID}, error={type(e).__name__}", LogLevel.ERROR,
+                "LLM 任务记录创建失败", f"task={task.taskID}, error={type(e).__name__}", LogLevel.ERROR,
             )
             return TaskOutcome(
-                status=TaskStatus.FAILED, detail="工作上下文创建失败", error=e,
+                status=TaskStatus.FAILED, detail="任务记录创建失败", error=e,
                 taskID=task.taskID, contextID=contextID,
             )
 
@@ -277,6 +369,8 @@ async def runRequest(
             f"{'共享' if request.includeContext else '独立'}上下文{forkDetail}",
             LogLevel.INFO,
         )
+        # 登记运行之后的执行都收在这层 try 里，finally 保证 unregisterTask；
+        # 任务行创建失败发生在登记之前，走上方就地 return，不进这层
         try:
             modelCalls = 0
             # 这个列表与任务循环共用：循环每完成一个操作就追加一条，审核分叉
@@ -284,7 +378,7 @@ async def runRequest(
             liveRecords: list[OperationRecord] = []
             try:
                 if fork is None:
-                    historyBlock = await buildHistoryBlock(store, contextID)
+                    historyBlock = await buildHistoryBlock(store, contextID, records=initialRows)
                     extraBlocks = list(request.extraBlocks)
                     if historyBlock is not None:
                         extraBlocks.append(historyBlock)
@@ -317,10 +411,16 @@ async def runRequest(
                 )
             else:
                 compactor = _makeCompactor(store, contextID, task.taskID, modelInput)
+                fetchChatSyncBlock = _makeChatSyncFetcher(
+                    store, contextID, task, request, initialSentRowIDs, liveRecords,
+                )
 
                 async def _callModel(*, instructions: list[str], appendix: str) -> str:
                     nonlocal modelCalls
                     modelCalls += 1
+                    syncBlock = await fetchChatSyncBlock()
+                    if syncBlock:
+                        appendix = f"{appendix}\n\n{syncBlock}" if appendix else syncBlock
                     return await requestModelOutput(modelInput, instructions=instructions, appendix=appendix)
 
                 try:
@@ -371,10 +471,10 @@ async def runRequest(
 
 
 
-async def _createTaskRecord(store, contextID: str, taskID: str) -> None:
-    """保存任务的运行初始状态；取消时等创建结束，再将已创建的任务标为中断。"""
+async def _createTaskRecord(store, contextID: str, taskID: str, metadata: dict) -> None:
+    """保存任务的运行初始状态与请求记录；取消时等创建结束，再将已创建的任务标为中断。"""
     async def create():
-        await store.createTask(contextID, taskID)
+        await store.createTask(contextID, taskID, metadata=metadata)
 
     worker = asyncio.create_task(create())
     try:

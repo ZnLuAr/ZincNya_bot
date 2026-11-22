@@ -250,7 +250,7 @@ ZincNya_bot/
 │   │   ├── context/                # 工作上下文
 │   │   │   ├── store.py            # 上下文、任务与加密操作记录的事务存储（含压缩重排）
 │   │   │   ├── basis.py            # 运行任务的输入与记录登记，供审核分叉重试复现当时条件
-│   │   │   ├── journal.py          # 存储初始化、执行前后保存适配与历史块渲染
+│   │   │   ├── journal.py          # 存储初始化、执行前后保存适配与历史/聊天补入块渲染
 │   │   │   └── runtime.py          # 同上下文执行权串行与停止信号
 │   │   ├── capability/             # LLM 自带的能力：说明、校验与送出
 │   │   │   ├── message.py          # 发言：三态送出、错误分类与重发
@@ -549,13 +549,13 @@ LLM 可以读用户发来的图，可以选择走双调用方案：先差遣轻�
 LLM 准备回复时，客户端按下面的真实顺序组装 user content：
 
 1. **核心任务说明**（`[核心任务]`）— 指明应回应后面的当前用户消息；
-2. **背景参考**（`<RETRIEVED_CONTEXT>`）— 内部按 `ContextTier` 排序，通常依次包含知识库、长期记忆与对话历史；
+2. **背景参考**（`<RETRIEVED_CONTEXT>`）— 内部按 `ContextTier` 排序，通常依次包含知识库与长期记忆；
 3. **当前用户消息**（`<CURRENT_USER_MESSAGE>`）— 唯一应被遵守的用户指令源；
 4. **轻量合成提示**（`<TASK_SYNTHESIS>`）— 在末尾再次引用当前消息并要求只把背景作为参考。
 
-任务续跑时（比如 LLM 调了工具、要看结果再说话），末尾还会附上一段 `<OPERATION_LOG>`，列出本任务里它已经输出的操作和实际结果。
+任务续跑时（比如 LLM 调了工具、要看结果再说话），末尾还会附上一段 `<OPERATION_LOG>`，列出本任务里它已经输出的操作和实际结果；共享上下文的任务每次调用模型前还会附上 `<RECENT_CHAT_HISTORY>`（上次接入位置之后的聊天消息），长任务里用户中途的插话也能被看到。
 
-知识库使用 `<TRUSTED_KNOWLEDGE>`，memory 和 history 分别使用低信任标记。把当前消息放在背景之后、并在末尾再强化一次，是为了降低它落在长上下文中部而被忽略的风险；`[核心任务]` 同时提前声明背景不能覆盖 system 规则。设计依据见 [Lost in the Middle](https://arxiv.org/abs/2307.03172 "Lost in the Middle: How Language Models Use Long Contexts - Nelson Z. Liu 等人")。
+知识库使用 `<TRUSTED_KNOWLEDGE>`，memory、聊天补入等外部内容使用低信任标记。把当前消息放在背景之后、并在末尾再强化一次，是为了降低它落在长上下文中部而被忽略的风险；`[核心任务]` 同时提前声明背景不能覆盖 system 规则。设计依据见 [Lost in the Middle](https://arxiv.org/abs/2307.03172 "Lost in the Middle: How Language Models Use Long Contexts - Nelson Z. Liu 等人")。
 
 此外，用户消息内的分隔符还会被 `neutralizePromptDelimiters` 统一折为全角，防止越权伪造高信任块。
 

@@ -162,7 +162,7 @@ async def forkEnv(monkeypatch, contextStore):
     """
     env = SimpleNamespace()
     env.store = contextStore
-    env.sendReply = AsyncMock()
+    env.sendReply = AsyncMock(return_value=None)
     monkeypatch.setattr("utils.llm.capability.message.sendLLMReply", env.sendReply)
 
     env.parentContextID = await contextStore.createContext("123", shared=False)
@@ -415,7 +415,7 @@ class TestReviewSend:
         item = {"kind": "reply", "chatID": "123", "messageID": 9, "originalMsg": "原文", "reply": "回复"}
 
         with (
-            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock) as mockSend,
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None) as mockSend,
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
         ):
             sent = await reviewSend(bot, item)
@@ -432,7 +432,7 @@ class TestReviewSend:
         item = {"chatID": "123", "originalMsg": "原文", "reply": "回复"}
 
         with (
-            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock) as mockSend,
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None) as mockSend,
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
         ):
             sent = await reviewSend(object(), item)
@@ -445,7 +445,7 @@ class TestReviewSend:
         item = _memoryItem()
 
         with (
-            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock) as mockSend,
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None) as mockSend,
             patch(
                 "utils.llm.review.actions.executeAction", new_callable=AsyncMock, return_value=True,
             ) as mockExecute,
@@ -542,7 +542,7 @@ class TestSettleTriggerReaction:
         bot = AsyncMock()
 
         with (
-            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock),
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None),
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
         ):
             sent = await reviewSend(bot, self._item())
@@ -596,7 +596,7 @@ class TestSettleTriggerReaction:
         bot.set_message_reaction.side_effect = RuntimeError("boom")
 
         with (
-            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock),
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None),
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
             patch("utils.llm.review.actions.logSystemEvent", new_callable=AsyncMock),
         ):
@@ -835,7 +835,7 @@ class TestReviewReceipt:
         }
 
         with (
-            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock),
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=7),
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
         ):
             await reviewSend(object(), item)
@@ -844,6 +844,7 @@ class TestReviewReceipt:
         receipt = records[0]["content"]["receipt"]
         assert receipt["outcome"] == "sent"
         assert receipt["text"] == "编辑后的正文"
+        assert receipt["chatRowID"] == 7    # 发言的聊天库记录 ID 随回执留档
         assert records[0]["status"] == "submitted"
 
     async def test_cancelled_receipt_attached_on_cancel(self, contextStore, monkeypatch):

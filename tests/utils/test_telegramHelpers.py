@@ -121,26 +121,31 @@ class TestIsMentionedByEntity:
 class TestSendLLMReplyHistory:
 
     @patch("utils.core.logger.logAction", new_callable=AsyncMock)
-    @patch("utils.telegramHelpers.recordBotMessage", new_callable=AsyncMock)
+    @patch("utils.telegramHelpers.recordBotMessage", new_callable=AsyncMock, return_value=9)
     async def test_success_records_history(self, mockRecord, mockLog):
-        """发送成功 → recordBotMessage 恰一次（chatID 归一 str、记原始 Markdown reply）"""
+        """发送成功 → recordBotMessage 恰一次（chatID 归一 str、记原始 Markdown、带 tg 消息 ID），返回记录 ID"""
         bot = AsyncMock()
-        await sendLLMReply(bot=bot, chatID=123, reply="**回复**内容")
+        bot.send_message.return_value = SimpleNamespace(message_id=501)
+
+        rowID = await sendLLMReply(bot=bot, chatID=123, reply="**回复**内容")
 
         bot.send_message.assert_awaited_once()
-        mockRecord.assert_awaited_once_with("123", "**回复**内容")
+        mockRecord.assert_awaited_once_with("123", "**回复**内容", telegramMessageID=501)
+        assert rowID == 9
 
     @patch("utils.core.logger.logAction", new_callable=AsyncMock)
     @patch("utils.telegramHelpers.recordBotMessage", new_callable=AsyncMock)
     async def test_degraded_resend_still_records(self, mockRecord, mockLog):
-        """HTML 解析失败降级纯文本重发成功 → 仍恰写一次"""
+        """HTML 解析失败降级纯文本重发成功 → 仍恰写一次（记降级重发那条的 tg 消息 ID）"""
         bot = AsyncMock()
-        bot.send_message.side_effect = [BadRequest("Bad Request: can't parse entities"), None]
+        bot.send_message.side_effect = [
+            BadRequest("Bad Request: can't parse entities"), SimpleNamespace(message_id=502),
+        ]
 
         await sendLLMReply(bot=bot, chatID="123", reply="坏格式 <b>回复")
 
         assert bot.send_message.await_count == 2
-        mockRecord.assert_awaited_once_with("123", "坏格式 <b>回复")
+        mockRecord.assert_awaited_once_with("123", "坏格式 <b>回复", telegramMessageID=502)
 
     @patch("utils.core.logger.logAction", new_callable=AsyncMock)
     @patch("utils.telegramHelpers.recordBotMessage", new_callable=AsyncMock)

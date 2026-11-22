@@ -93,7 +93,6 @@ from .memory import (
 from .backgroundBuilder import (
     buildConversationContext,
     buildStructuredMemoryContext,
-    buildHistoryContext,
     buildKnowledgeContext,
 )
 from .knowledge import (

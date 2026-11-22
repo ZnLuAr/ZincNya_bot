@@ -332,7 +332,7 @@ async def reviewSend(bot, item: dict) -> bool:
         return await _approveMemoryReview(item)
 
     # kind == "reply"
-    await sendLLMReply(
+    chatRowID = await sendLLMReply(
         bot=bot,
         chatID=item["chatID"],
         reply=item["reply"],
@@ -342,7 +342,10 @@ async def reviewSend(bot, item: dict) -> bool:
         "System", "LLM 审核：发送",
         f"原文：{item['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
-    await writeReviewReceipt(item, {"outcome": "sent", "text": item["reply"], "at": time.time()})
+    await writeReviewReceipt(
+        item,
+        {"outcome": "sent", "text": item["reply"], "at": time.time(), "chatRowID": chatRowID},
+    )
     await settleTriggerReaction(item, bot)
     return True
 

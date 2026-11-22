@@ -219,7 +219,7 @@ async def sendLLMReply(
     reply: str,
     replyToMessageID: int | None = None,
     maxLength: int = TG_MESSAGE_MAX_LEN,
-) -> None:
+) -> int | None:
     """
     发送 LLM 回复：转换 Markdown → HTML + 自动错误降级
 
@@ -236,6 +236,10 @@ async def sendLLMReply(
         replyToMessageID: 回复的消息 ID（可选）
         maxLength: 最大消息长度（默认 4096）
 
+    返回：
+        聊天历史记录 ID（供发言操作关联，工作上下文补新时跳过已呈现的发言）；
+        写库失败返回 None。只关心成功与否的调用方按真值使用不受影响。
+
     示例：
         await sendLLMReply(
             bot=context.bot,
@@ -249,7 +253,7 @@ async def sendLLMReply(
     text, parse_mode = prepareMarkdownReply(reply, maxLength)
 
     try:
-        await bot.send_message(
+        sent = await bot.send_message(
             chat_id=chatID,
             text=text,
             parse_mode=parse_mode,
@@ -266,7 +270,7 @@ async def sendLLMReply(
                 LogChildType.WITH_ONE_CHILD,
             )
             truncated = truncateText(reply, maxLength, suffix="...")
-            await bot.send_message(
+            sent = await bot.send_message(
                 chat_id=chatID,
                 text=truncated,
                 reply_to_message_id=replyToMessageID,
@@ -276,5 +280,8 @@ async def sendLLMReply(
 
     # 发送成功（含 HTML 解析失败降级重发路径）→ 写入聊天历史。
     # 记转换前的原始 Markdown reply（与 mainLoop 记 textToSend 原文同语义）；
-    # recordBotMessage → saveMessage 内部自带 try/except 返回 bool，发送路径不会被写库失败炸掉
-    await recordBotMessage(str(chatID), reply)
+    # recordBotMessage 内部自带 try/except 返回 None，发送路径不会被写库失败炸掉。
+    # 带 Telegram 消息 ID：同一条消息重复入库自然去重
+    return await recordBotMessage(
+        str(chatID), reply, telegramMessageID=sent.message_id,
+    )

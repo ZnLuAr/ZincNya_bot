@@ -191,7 +191,7 @@ async def handleReviewCallback(update: Update, context: ContextTypes.DEFAULT_TYP
     await query.answer()
 
     if action == "send":
-        await sendLLMReply(
+        chatRowID: int = await sendLLMReply(
             bot=context.bot,
             chatID=chatID,
             reply=reviewData["reply"],
@@ -210,7 +210,10 @@ async def handleReviewCallback(update: Update, context: ContextTypes.DEFAULT_TYP
         deleteReviewEntry(context.bot_data, key)
         await logAction("System", f"LLM 生成内容审核通过：{chatID}", f"原文：{reviewData['originalMsg']}", LogLevel.INFO, LogChildType.WITH_CHILD)
         await logAction("System", "", f"生成的消息：{reviewData['reply']}", LogLevel.INFO, LogChildType.LAST_CHILD)
-        await writeReviewReceipt(reviewData, {"outcome": "sent", "text": reviewData["reply"], "at": time.time()})
+        await writeReviewReceipt(
+            reviewData,
+            {"outcome": "sent", "text": reviewData["reply"], "at": time.time(), "chatRowID": chatRowID},
+        )
         await settleTriggerReaction(reviewData, context.bot)
 
     elif action == "retry":

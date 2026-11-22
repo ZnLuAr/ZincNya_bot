@@ -54,11 +54,20 @@ saveMessage(chatID, direction, sender, content)
     保存一条消息到数据库（自动加密）
     当消息数量超过 CHAT_HISTORY_LIMIT 时，自动删除最旧的消息
 
-recordBotMessage(chatID, content)
-    把 bot 的发言记为对话历史（outgoing + BOT_DISPLAY_NAME 恒等对）。
+recordBotMessage(chatID, content, telegramMessageID=None)
+    把 bot 的发言记为对话历史（outgoing + BOT_DISPLAY_NAME 恒等对），
+    返回新增记录 ID；重复（同 telegramMessageID 已入库）或失败返回 None。
     发送路径（sendLLMReply / sendMsg / chatScreen mainLoop）调用它而非裸
     saveMessage——「bot 何时该入库」的策略在此有主，新增发送路径 grep
-    此名即得记录入口
+    此名即得记录入口。LLM 发言带 telegramMessageID：聊天库按 (chatID,
+    消息 ID) 去重，且记录 ID 可回填到发言操作，供工作上下文补新时跳过
+
+loadMessagesSince(chatID, afterID, limit, excludeTelegramIDs=())
+    从聊天库位置 afterID 之后取「最近 limit 条」消息（afterID=0 表示从头，
+    即最近 limit 条），超出的旧消息不接入并报告省略条数。返回
+    (messages, omittedCount, coveredMaxID)：messages 按时间升序且含 id /
+    telegramMessageID；coveredMaxID 是本次窗口覆盖到的最大位置（含被
+    excludeTelegramIDs 跳过的），调用方以此推进接入位置，避免重复读取
 
 recordBotReaction(chatID, emoji)
     把 bot 加的 reaction 记为对话历史，格式与用户的 reaction 一致
@@ -301,16 +310,24 @@ async def recordIncomingMessage(
     )
 
 
-async def recordBotMessage(chatID: str, content: str) -> bool:
+async def recordBotMessage(
+    chatID: str, content: str, *, telegramMessageID: int | None = None,
+) -> int | None:
     """
     把 bot 的发言记为对话历史（outgoing + BOT_DISPLAY_NAME 恒等对）。
 
     发送路径（sendLLMReply / sendMsg / chatScreen mainLoop）调用它而非裸
     saveMessage——「bot 何时该入库」的策略在此有主，新增发送路径 grep 此名即得记录入口。
+    LLM 发言传 telegramMessageID：同一条消息重复入库自然去重，返回的记录 ID
+    供发言操作关联（工作上下文补新时跳过已呈现的发言）。
 
-    参数与返回同 saveMessage（content 明文进、密文落盘，失败返回 False 不抛）。
+    返回新增记录 ID；重复（同 telegramMessageID 已入库）或保存失败返回 None。
+    只关心成功与否的旧调用方按真值使用不受影响。
     """
-    return await saveMessage(chatID, "outgoing", BOT_DISPLAY_NAME, content)
+    return await _saveMessage(
+        chatID, "outgoing", BOT_DISPLAY_NAME, content,
+        telegramMessageID=telegramMessageID,
+    )
 
 
 async def recordBotReaction(chatID: str, emoji: str) -> bool:
@@ -407,6 +424,103 @@ async def loadHistory(chatID: str, limit: int = 0, offset: int = 0) -> List[dict
             exception=e
         )
         return []
+
+
+async def loadMessagesSince(
+    chatID: str,
+    afterID: int,
+    limit: int,
+    *,
+    excludeTelegramIDs: tuple[int, ...] | list[int] = (),
+    excludeRowIDs: tuple[int, ...] | list[int] = (),
+) -> tuple[List[dict], int, int]:
+    """
+    从聊天库位置 afterID 之后取最近 limit 条消息，供工作上下文按位置补新。
+
+    afterID=0 表示没有接入位置（等同取最近 limit 条）。积压超出 limit 时接入
+    最新的部分，更旧的省略（omittedCount 报条数，正文不提供）；两类排除都不算
+    省略——触发消息（excludeTelegramIDs）已在当前请求块呈现，已关联发言
+    （excludeRowIDs）已在操作记录呈现。
+
+    返回 (messages, omittedCount, coveredMaxID)：messages 按时间升序，每条含
+    id / telegramMessageID / direction / sender / content / timestamp；
+    coveredMaxID 是窗口覆盖的最大位置（不排除任何消息，含被跳过的）——调用方
+    以此推进接入位置，下轮不再重复读取。没有积压时 coveredMaxID 原样返回 afterID。
+
+    读取或解密失败记日志并按无新增处理（空列表、位置不推进）；历史是增强，
+    不因个别损坏阻断任务。
+    """
+    try:
+        fernet = getFernet()
+
+        def _query(conn):
+            # 三条查询共用 BEGIN 固定的读快照：coveredMaxID 与窗口 rows 必须同口径，
+            # 否则语句间隙提交的新消息会进 rows 却不进 coveredMaxID，调用方按
+            # covered 推进位置后，下轮会把这条消息再补入一次
+            conn.execute("BEGIN")
+            cursor = conn.cursor()
+            conditions = "chat_id = ? AND id > ?"
+            params: list = [str(chatID), int(afterID)]
+
+            def appendExclude(column: str, ids) -> None:
+                nonlocal conditions
+                if ids:
+                    conditions += f" AND {column} NOT IN (%s)" % ",".join("?" for _ in ids)
+                    params.extend(int(value) for value in ids)
+
+            appendExclude("telegram_message_id", excludeTelegramIDs)
+            appendExclude("id", excludeRowIDs)
+            total = cursor.execute(
+                f"SELECT COUNT(*) FROM messages WHERE {conditions}", params,
+            ).fetchone()[0]
+            coveredMaxID = cursor.execute(
+                "SELECT MAX(id) FROM messages WHERE chat_id = ? AND id > ?",
+                (str(chatID), int(afterID)),
+            ).fetchone()[0]
+            rows = cursor.execute(
+                f"SELECT id, direction, sender, content, timestamp, telegram_message_id"
+                f" FROM messages WHERE {conditions} ORDER BY id DESC LIMIT ?",
+                [*params, int(limit)],
+            ).fetchall()
+            return total, coveredMaxID, rows
+
+        total, coveredMaxID, rows = await chatHistoryDB.run(_query)
+        messages = []
+        skippedCount = 0
+        for row in rows:
+            try:
+                decryptedContent = fernet.decrypt(row["content"]).decode("utf-8")
+            except Exception:
+                # 解密失败的消息跳过（可能是密钥已更改），不计省略也不阻断
+                skippedCount += 1
+                continue
+            messages.append({
+                "id": row["id"],
+                "telegramMessageID": row["telegram_message_id"],
+                "direction": row["direction"],
+                "sender": row["sender"],
+                "content": decryptedContent,
+                "timestamp": datetime.fromisoformat(row["timestamp"]) if row["timestamp"] else None,
+            })
+        messages.reverse()
+
+        omittedCount = max(0, total - len(rows))
+        if skippedCount > 0:
+            await logSystemEvent(
+                "❌ 消息解密失败……",
+                f"ChatID {chatID}: 补新窗口有 {skippedCount} 条消息读取失败",
+                LogLevel.WARNING
+            )
+        return messages, omittedCount, coveredMaxID if coveredMaxID is not None else afterID
+
+    except Exception as e:
+        await logSystemEvent(
+            "❌ 补新消息读取失败……",
+            f"Chat {chatID}: {str(e)}",
+            LogLevel.ERROR,
+            exception=e
+        )
+        return [], 0, afterID
 
 
 async def getChatList() -> List[dict]:

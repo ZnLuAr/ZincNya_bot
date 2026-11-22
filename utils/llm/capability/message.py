@@ -165,9 +165,10 @@ async def deliverMessage(
         )
 
     origin = request.origin
+    chatRowID: int | None = None
     try:
         if autoMode == "on":
-            await _sendDirectly(text, request=request, bot=bot)
+            chatRowID = await _sendDirectly(text, request=request, bot=bot)
         elif autoMode == "off":
             await _sendReviewCards(
                 text, request=request, bot=bot, botData=botData, opsList=opsList,
@@ -188,7 +189,7 @@ async def deliverMessage(
 
         await asyncio.sleep(_SEND_RETRY_DELAY_SECONDS)
         try:
-            await sendLLMReply(
+            chatRowID = await sendLLMReply(
                 bot=bot,
                 chatID=origin.chatID,
                 reply=text,
@@ -201,7 +202,7 @@ async def deliverMessage(
             return _sendFailureResult(e2, autoMode)
 
     if autoMode == "on":
-        return OperationResult(status=OperationStatus.DONE, modelText="已发送")
+        return OperationResult(status=OperationStatus.DONE, modelText="已发送", chatRowID=chatRowID)
     return OperationResult(
         status=OperationStatus.SUBMITTED,
         modelText="已交给管理员审核，批准前不会到达对方",
@@ -223,10 +224,10 @@ def _sendFailureResult(error: TelegramError, autoMode: str) -> OperationResult:
     )
 
 
-async def _sendDirectly(text: str, *, request: TaskRequest, bot) -> None:
-    """on：直接发到触发消息所在的聊天。"""
+async def _sendDirectly(text: str, *, request: TaskRequest, bot) -> int | None:
+    """on：直接发到触发消息所在的聊天，返回聊天库记录 ID（写库失败为 None）。"""
     origin = request.origin
-    await sendLLMReply(
+    chatRowID = await sendLLMReply(
         bot=bot,
         chatID=origin.chatID,
         reply=text,
@@ -235,6 +236,7 @@ async def _sendDirectly(text: str, *, request: TaskRequest, bot) -> None:
     )
     await logAction("System", f"LLM 生成内容直接发送至 @{origin.sender}（{origin.chatID}）", f"原文：{request.displayOriginalMsg}", LogLevel.INFO, LogChildType.WITH_CHILD)
     await logAction("System", "", f"生成的消息：{text}", LogLevel.INFO, LogChildType.LAST_CHILD)
+    return chatRowID
 
 
 async def _sendReviewCards(

@@ -59,5 +59,4 @@
 
 ### 测试思路
 
-1. **历史格式化**：时间戳 + 发送者 + 内容的统一格式
-2. **块隔离**：UNTRUSTED_MEMORY / UNTRUSTED_HISTORY / TRUSTED_KNOWLEDGE 的安全标记
+1. **块隔离**：UNTRUSTED_MEMORY / TRUSTED_KNOWLEDGE 的安全标记；聊天补入块（RECENT_CHAT_HISTORY）的渲染与中和在 context/test_journal.py 测
