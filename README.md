@@ -128,7 +128,7 @@ ZincNya_bot/
 │   ├── .chatKey                    # 字段级加密共用密钥（三库共用，不会被提交）
 │   ├── todos.db                    # 待办事项数据库（content 字段加密，不会被提交）
 │   ├── afcToolsBuiltin.json        # 内置 AFC 工具清单（manifest）
-│   ├── afcTools.json               # AFC 工具启用开关（不会被提交）
+│   ├── afcTools.json               # AFC 工具启用与审批开关（不会被提交）
 │   ├── afcToolsCustom.json         # 第三方 AFC 工具清单（不会被提交）
 │   ├── llm/                        # LLM 相关数据（不会被提交）
 │   │   ├── llmConfig.json          # LLM 功能配置
@@ -151,7 +151,7 @@ ZincNya_bot/
 │   ├── todos.py                    # /todos 待办事项管理
 │   ├── reaction.py                 # 消息 reaction 记录到聊天历史
 │   ├── llm.py                      # LLM 自动回复入口（门禁、消息提取、防抖调度；为每个任务提供发言与记忆操作的送出方式）
-│   ├── llmReview.py                # Telegram 端 LLM 审核回调：按钮、:edit / :fb（审核卡由 utils/llm/capability/ 发出）
+│   ├── llmReview.py                # Telegram 端 LLM 审核回调：按钮、:edit / :fb、工具审批（发言/记忆审核卡由 capability/ 发出，工具审批卡由 review/approval.py 发出）
 │   ├── llmCommand.py               # Telegram 端 /llm 命令（ops 控制）
 │   └── shutdown.py                 # 远程关机/重启/状态（仅 ops）
 │
@@ -166,8 +166,11 @@ ZincNya_bot/
 │   │   ├── todos.py                # /todos 待办事项管理（控制台）
 │   │   ├── llm/                    # /llm LLM 功能控制与控制台审核（包）
 │   │   │   ├── _dispatch.py        # execute 主分发 + 状态汇总 + getHelp
+│   │   │   ├── approvalCmd.py      # /llm approval 子命令（工具审批收紧）
+│   │   │   ├── contextCmd.py       # /llm context 子命令
 │   │   │   ├── memoryCmd.py        # /llm memory 子命令
 │   │   │   ├── knowledgeCmd.py     # /llm knowledge 子命令
+│   │   │   ├── taskCmd.py          # /llm task 子命令
 │   │   │   └── review/             # 审核交互（控制台 / chatScreen）
 │   │   ├── news.py                 # /news 新闻推送管理
 │   │   ├── killsticker.py          # /killsticker 中止表情包下载任务
@@ -260,7 +263,8 @@ ZincNya_bot/
 │   │       ├── items.py            # 审核项的创建与存取（控制台队列与 Telegram 的 bot_data）
 │   │       ├── cards.py            # Telegram 审核卡的文字与键盘
 │   │       ├── console.py          # 控制台展示文字、重试产生的记忆操作入队
-│   │       └── actions.py          # 批准 / 重试 / 补充反馈重试 / 取消 / 编辑
+│   │       ├── actions.py          # 批准 / 重试 / 补充反馈重试 / 取消 / 编辑
+│   │       └── approval.py         # 工具审批：票据存取、审批卡投递与等待裁决
 │   │
 │   ├── afc/                        # AFC 工具调用框架
 │   │   ├── registry.py             # 工具注册表（类型注解 + docstring → OpenAI schema）
@@ -268,7 +272,7 @@ ZincNya_bot/
 │   │   ├── contextBuilder.py       # 工具说明渲染（tool 操作的写法 + 各工具函数的签名与参数说明）
 │   │   ├── capability.py           # 把 AFC 登记为 LLM 操作循环的 tool 能力
 │   │   ├── errors.py               # AFC 异常基类
-│   │   ├── toolManager.py          # AFC 工具状态管理（启用开关 / manifest 读写）
+│   │   ├── toolManager.py          # AFC 工具状态管理（启用开关 / 审批开关 / manifest 读写）
 │   │   └── tools/                  # 工具实现（weather/calc/datetime/web，可用 scripts/afc_tools.py 管理）
 │   │
 │   ├── todos/                      # 待办事项子系统
@@ -568,6 +572,8 @@ LLM 准备回复的过程中，可以自主调用外部工具（如天气查询�
 LLM 的每次输出是一个 `<OPERATIONS>` 块，里面是一批操作：对用户说话（`message`）、申请修改记忆（`memory_action`）、调用工具（`tool`）都是操作。已启用工具的名称、签名和参数说明会随操作协议一起交给 LLM；它需要用工具时就写一个 `tool` 操作，客户端校验、执行后把结果记进 `<OPERATION_LOG>` 交还给它，此后 LLM 再决定下一步（另外，单个工具最多给 15 秒的时间，一个任务最多调用模型 16 次）。
 
 工具说明是全量提供的：启用了哪些工具，LLM 就能看到哪些，用不用由它自己决定。工具的开关归 `python scripts/afc_tools.py enable / disable <工具名>` 管。
+
+工具还可以要求人工审批：工具清单（manifest）声明 `requiresApproval`，或 ops 用控制台命令 `llm approval force <工具名>` 收紧。两路是 OR 关系——ops 只能把免审工具收紧成需审批，不能放宽工具自己的声明（`llm approval` 无参列表查看，`llm approval unforce <工具名>` 撤销收紧）。需审批的工具调用在执行前把审批卡投给全部 LLM ops（任何一位可裁决），批准后执行、取消或过期记跳过；`autoMode` 只管发言与记忆操作的送出/送审，工具审批与它无关，`on` 模式下需审批的工具照样等批准。
 
 ### 审核补充反馈
 

@@ -75,7 +75,7 @@
 ```
 handlers/
 ├── llm.py              # 本文档主体：LLM 消息处理入口
-├── llmReview.py        # Telegram 审核按钮 callback、:edit / :fb（审核卡由 utils/llm/capability/ 发出）
+├── llmReview.py        # Telegram 审核按钮 callback、:edit / :fb、工具审批（发言/记忆审核卡由 capability/ 发出，工具审批卡由 review/approval.py 发出）
 └── llmCommand.py       # /llm ops 命令
 
 utils/
@@ -119,7 +119,8 @@ utils/llm/
 │   ├── items.py        # 审核项的创建与存取（控制台队列与 Telegram 的 bot_data）
 │   ├── cards.py        # Telegram 审核卡的文字与键盘
 │   ├── console.py      # 控制台展示文字、重试产生的记忆操作入队
-│   └── actions.py      # 批准 / 重试 / 补充反馈重试 / 取消 / 编辑
+│   ├── actions.py      # 批准 / 重试 / 补充反馈重试 / 取消 / 编辑
+│   └── approval.py     # 工具审批：票据存取、审批卡投递与等待裁决
 ├── memory/
 │   ├── types.py        # MemoryTurn / MemoryQuery 等跨入口数据契约
 │   ├── action.py       # 记忆操作解析、校验、执行
@@ -640,6 +641,8 @@ def register():
 /llm stop <taskID>            停止一个运行中的任务（支持唯一前缀）
 /llm context [--page <n> | show|delete <id|chatID>] 查看 / 删除工作上下文（仅控制台）
 ```
+
+工具审批的管理走控制台命令 `llm approval [force|unforce <工具名>]`（见 `utils/command/llm/approvalCmd.py`）：无参列出各工具的声明与收紧状态，force 把工具收紧为需审批，unforce 撤销收紧（工具 manifest 自带 `requiresApproval` 声明的仍需审批——ops 只能收紧不能放宽）。审批卡由 `handlers/llmReview.py` 的 `handleToolReviewCallback` 处理（批准 / 重试 / 取消），票据与审批项在 `utils/llm/review/approval.py` 的模块级状态里，与 `bot_data` 审核项相互独立。
 
 记忆条目的增删改查走**控制台**命令（`llm memory add | edit | list | retrieval legacy|hybrid | status`，见 `utils/command/llm/memoryCmd.py`），不在 Telegram 端：`retrieval hybrid` 只切换运行时配置，不安装模型，默认保持 `legacy`；`status` 只读地输出模式、校准原因、条目计数、向量覆盖率与容量饱和标记，不输出正文或 hint，也不会因为查看状态而启动编码器。
 
