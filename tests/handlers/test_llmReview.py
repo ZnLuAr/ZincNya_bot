@@ -25,16 +25,27 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 
+import pytest
+
+import utils.llm.review.approval as approvalModule
 from handlers.llmReview import (
     handleFeedbackRetry,
     handleMemoryReviewCallback,
     handleReviewCallback,
+    handleToolReviewCallback,
 )
 from utils.llm.capability.message import deliverMessage
 from utils.llm.memory.action import MemoryActionContext
 from utils.llm.memory.types import MemoryQuery, MemoryTurn
 from utils.llm.models import MessageInput, MessageOrigin, TaskRequest
 from utils.llm.operation.types import OperationStatus, TaskOutcome, TaskStatus
+from utils.llm.review.approval import (
+    DECISION_APPROVED,
+    DECISION_CANCELLED,
+    finalizeToolReview,
+    resolveToolApproval,
+    takeTaskTicket,
+)
 
 
 
@@ -461,3 +472,209 @@ class TestMemoryReviewConflict:
         assert key not in mockContext.bot_data
         assert f"llm_editidx_{_REVIEW_MSG_ID}" not in mockContext.bot_data
         assert "已批准 · 成功" in query.message.edit_text.await_args.args[0]
+
+
+
+
+# ===========================================================================
+# 工具审批按钮回调（票据在 approval.py 模块级状态里，不经 bot_data）
+# ===========================================================================
+
+def _seedTicket(*, anchorIndex: int = 3, taskID: str = "task-1"):
+    """预置一张已投递的审批票据 + 审批项（卡片在 ops 私聊 _REVIEW_MSG_ID）。"""
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    ticket = approvalModule.ToolApprovalTicket(
+        ticketID="tick-1", taskID=taskID, chatID=str(_CHAT_ID),
+        operationIndex=4, toolName="web.read", parameters={"url": "https://example.com"},
+        anchorIndex=anchorIndex, bot=None, future=loop.create_future(),
+        modelCall=1,
+    )
+    approvalModule._tickets[ticket.ticketID] = ticket
+    approvalModule._taskTickets.setdefault(taskID, {})[4] = ticket
+    approvalModule._reviews[ticket.ticketID] = {
+        "taskID": taskID, "chatID": str(_CHAT_ID),
+        "cards": [(_OPS_ID, _REVIEW_MSG_ID)], "createdAt": 9999999999.0,
+    }
+    approvalModule._cardIndex[f"{_OPS_ID}_{_REVIEW_MSG_ID}"] = ticket.ticketID
+    return ticket
+
+
+def _makeToolQuery(action: str):
+    query = MagicMock()
+    query.data = f"llm:toolreview:{action}:{_CHAT_ID}"
+    query.from_user.id = _OPS_ID
+    query.message.chat_id = int(_OPS_ID)
+    query.message.message_id = _REVIEW_MSG_ID
+    query.message.edit_text = AsyncMock()
+    query.answer = AsyncMock()
+    return query
+
+
+@pytest.fixture(autouse=True)
+def cleanApprovalState():
+    """审批票据模块级状态每个用例起点干净（不受同文件其他用例影响）。"""
+    for table in (approvalModule._tickets, approvalModule._taskTickets, approvalModule._reviews, approvalModule._cardIndex):
+        table.clear()
+    yield
+    for table in (approvalModule._tickets, approvalModule._taskTickets, approvalModule._reviews, approvalModule._cardIndex):
+        table.clear()
+
+
+class TestToolReviewCallback:
+
+    async def test_approve_edits_card_and_finalizes(self, mockContext, mockUpdate):
+        """批准：票据落定、卡片改已批准、审批项删除而暂存保留（handle 仍要取）。"""
+        ticket = _seedTicket()
+        query = _makeToolQuery("approve")
+        mockUpdate.callback_query = query
+
+        with (
+            patch("handlers.llmReview.hasPermission", return_value=True),
+            patch("handlers.llmReview.logAction", new_callable=AsyncMock),
+        ):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        assert ticket.future.result() == DECISION_APPROVED
+        assert ticket.ticketID not in approvalModule._reviews
+        assert takeTaskTicket(ticket.taskID, 4) is ticket  # 取走即消费，暂存未被 finalize 误删
+        assert "已批准" in query.message.edit_text.await_args.args[0]
+
+    async def test_cancel_edits_card_and_finalizes(self, mockContext, mockUpdate):
+        ticket = _seedTicket()
+        query = _makeToolQuery("cancel")
+        mockUpdate.callback_query = query
+
+        with (
+            patch("handlers.llmReview.hasPermission", return_value=True),
+            patch("handlers.llmReview.logAction", new_callable=AsyncMock),
+        ):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        assert ticket.future.result() == DECISION_CANCELLED
+        assert ticket.ticketID not in approvalModule._reviews
+        assert takeTaskTicket(ticket.taskID, 4) is ticket
+        assert "已取消" in query.message.edit_text.await_args.args[0]
+
+    async def test_finalized_card_reports_expired(self, mockContext, mockUpdate):
+        """另一位 ops 已裁决完毕（条目已收尾）：迟到点击提示失效。"""
+        ticket = _seedTicket()
+        resolveToolApproval(ticket.ticketID, DECISION_APPROVED)
+        finalizeToolReview(ticket.ticketID)
+        query = _makeToolQuery("approve")
+        mockUpdate.callback_query = query
+
+        with patch("handlers.llmReview.hasPermission", return_value=True):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        assert "失效" in query.message.edit_text.await_args.args[0]
+
+    async def test_concurrent_verdict_first_wins(self, mockContext, mockUpdate):
+        """两位 ops 并发点击（都过了反查）：先落定的裁决生效，后者静默返回。"""
+        ticket = _seedTicket()
+        resolveToolApproval(ticket.ticketID, DECISION_APPROVED)  # 先到者
+        query = _makeToolQuery("cancel")
+        mockUpdate.callback_query = query
+
+        with (
+            patch("handlers.llmReview.hasPermission", return_value=True),
+            patch("handlers.llmReview.logAction", new_callable=AsyncMock),
+        ):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        assert ticket.future.result() == DECISION_APPROVED
+        query.message.edit_text.assert_not_awaited()  # 卡片由先到者处理
+
+    async def test_unauthorized_click_is_silent(self, mockContext, mockUpdate):
+        ticket = _seedTicket()
+        query = _makeToolQuery("approve")
+        mockUpdate.callback_query = query
+
+        with patch("handlers.llmReview.hasPermission", return_value=False):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        assert not ticket.future.done()
+        query.answer.assert_not_awaited()
+        query.message.edit_text.assert_not_awaited()
+
+    async def test_retry_forks_from_anchor_record(self, mockContext, mockUpdate):
+        """重试：原票据按取消收尾后，以锚记录为分叉点构造同构 item 交给 reviewRetry。"""
+        ticket = _seedTicket(anchorIndex=3)
+        query = _makeToolQuery("retry")
+        mockUpdate.callback_query = query
+
+        anchor = SimpleNamespace(operation=SimpleNamespace(index=3, modelCall=1), taskID="task-1")
+        basis = SimpleNamespace(request=_makeRequest(), contextID="ctx-1", records=[anchor])
+        with (
+            patch("handlers.llmReview.takeTaskBasis", return_value=basis),
+            _mockRetry(outcome=_forkOutcome()) as env,
+        ):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        item = env.retry.await_args.args[0]
+        assert item["request"] is basis.request
+        assert item["forkOf"] == {
+            "taskID": "task-1", "contextID": "ctx-1",
+            "operationIndex": 3, "modelCall": 1,
+        }
+        assert env.retry.await_args.kwargs["logLabel"] == "tool retry"
+        assert ticket.future.result() == DECISION_CANCELLED  # 重试 = 弃原操作
+        assert ticket.ticketID not in approvalModule._reviews
+        edits = query.message.edit_text.await_args_list
+        assert "正在分叉重试" in edits[0].args[0]
+        assert "已分叉重试" in edits[1].args[0]
+
+    async def test_retry_forks_from_inherited_anchor_owner(self, mockContext, mockUpdate):
+        """锚行继承自父任务时（分叉任务第一批操作），分叉点跟着锚行真实归属走：
+        上下文存储按行归属查档，用当前任务 ID 会在预检处必败。"""
+        ticket = _seedTicket(anchorIndex=3)
+        query = _makeToolQuery("retry")
+        mockUpdate.callback_query = query
+
+        anchor = SimpleNamespace(operation=SimpleNamespace(index=3, modelCall=1), taskID="parent-task")
+        basis = SimpleNamespace(request=_makeRequest(), contextID="ctx-1", records=[anchor])
+        with (
+            patch("handlers.llmReview.takeTaskBasis", return_value=basis),
+            _mockRetry(outcome=_forkOutcome()) as env,
+        ):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        assert env.retry.await_args.args[0]["forkOf"]["taskID"] == "parent-task"
+
+    async def test_retry_without_anchor_reports_no_progress(self, mockContext, mockUpdate):
+        """锚点为 0（投卡时还没有已完成的操作）：无法分叉，卡片提示原因。"""
+        ticket = _seedTicket(anchorIndex=0)
+        query = _makeToolQuery("retry")
+        mockUpdate.callback_query = query
+
+        basis = SimpleNamespace(request=_makeRequest(), contextID="ctx-1", records=[])
+        with (
+            patch("handlers.llmReview.hasPermission", return_value=True),
+            patch("handlers.llmReview.takeTaskBasis", return_value=basis),
+            patch("handlers.llmReview.reviewRetry", new=AsyncMock()) as retry,
+        ):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        retry.assert_not_awaited()
+        assert not ticket.future.done()
+        assert "没有已完成的进度" in query.message.edit_text.await_args.args[0]
+
+    async def test_retry_failure_restores_card(self, mockContext, mockUpdate):
+        """reviewRetry 抛 ValueError：原卡带 ⚠️ 恢复（按钮可用），不记 ERROR。"""
+        ticket = _seedTicket(anchorIndex=3)
+        query = _makeToolQuery("retry")
+        mockUpdate.callback_query = query
+
+        anchor = SimpleNamespace(operation=SimpleNamespace(index=3, modelCall=1), taskID="task-1")
+        basis = SimpleNamespace(request=_makeRequest(), contextID="ctx-1", records=[anchor])
+        with (
+            patch("handlers.llmReview.takeTaskBasis", return_value=basis),
+            _mockRetry(error=ValueError("状态卡投递失败，重试未开始")),
+        ):
+            await handleToolReviewCallback(mockUpdate, mockContext)
+
+        edit = query.message.edit_text.await_args
+        assert "⚠️" in edit.args[0]
+        assert edit.kwargs.get("reply_markup") is not None
+        assert ticket.ticketID not in approvalModule._reviews  # 重试已按取消收尾票据

@@ -8,6 +8,8 @@ Telegram 审核卡的文字与键盘。
 控制台 / chatScreen 一侧的展示见 console.py。
 """
 
+import json
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import LLM_TASK_MAX_MODEL_CALLS, TG_MESSAGE_MAX_LEN
@@ -24,6 +26,7 @@ _CARD_CONTENT_LEN = 500  # 记忆审核卡片中 content 的截断长度
 _ORIGINAL_MSG_LEN = 1800  # 原始消息区截断长度（与 reply 预览同量级，控制卡片总长 < TG 上限）
 _REPLY_PREVIEW_LEN = 1800  # 审核卡片 reply 预览长度（正文 + 框架后留余量）
 _FORK_SHORT_ID_LEN = 8  # 分叉重试回执中新任务 ID 的短码长度（与状态卡一致）
+_TOOL_ARGS_LEN = 500  # 工具审批卡中参数预览的截断长度（与记忆卡 content 同量级）
 
 # 任务终态到分叉重试回执的短语（键为 TaskStatus.value）
 _TASK_OUTCOME_LABELS = {
@@ -249,3 +252,52 @@ def renderMemoryReviewCard(
     text = formatMemoryReviewText(action, originalMsg, displayBlocks, progressLine, forkSourceLine) + suffix
 
     return truncateCardText(text, TG_MESSAGE_MAX_LEN), buildMemoryReviewKeyboard(chatID)
+
+
+
+
+# ===========================================================================
+# 工具审批卡
+# ===========================================================================
+
+
+def formatToolApprovalText(
+    toolName: str, parameters, progressLine: str = "", forkSourceLine: str = "",
+) -> str:
+    """构造工具审批卡片 HTML：工具名 + 参数预览（<pre> 等宽），进度与来源行同记忆卡。"""
+    # f-string 里不能嵌套同引号（生产 3.11），dumps 先提出
+    argsJson = json.dumps(parameters, ensure_ascii=False) if parameters is not None else "{}"
+    argsBlock = f"<pre>{escapeHtml(truncateCardText(argsJson, _TOOL_ARGS_LEN))}</pre>"
+
+    lines = [f"[工具调用待审批]", ""]
+    metaParts = [part for part in (progressLine, forkSourceLine) if part]
+    if metaParts:
+        metaText = "\n".join(metaParts)
+        lines.append(f"<i>{escapeHtml(metaText)}</i>")
+        lines.append("")
+    lines.append(f"<b>工具</b>：{escapeHtml(toolName)}")
+    lines.append(f"<b>参数</b>\n{argsBlock}")
+    return "\n".join(lines)
+
+
+def buildToolApprovalKeyboard(chatID) -> InlineKeyboardMarkup:
+    """构造工具审批 inline keyboard（callback_data 不含 msgID，由 query.message.message_id 取）"""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ 批准", callback_data=f"llm:toolreview:approve:{chatID}"),
+            InlineKeyboardButton("🔄 重试", callback_data=f"llm:toolreview:retry:{chatID}"),
+            InlineKeyboardButton("❌ 取消", callback_data=f"llm:toolreview:cancel:{chatID}"),
+        ],
+    ])
+
+
+def renderToolApprovalCard(
+    toolName: str, parameters, chatID, suffix: str = "",
+    progressLine: str = "", forkSourceLine: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """
+    构造工具审批卡片 (text, markup)；suffix 接裁决后的动态标注（已批准 / 已取消等）。
+    progressLine / forkSourceLine 透传 formatToolApprovalText。
+    """
+    text = formatToolApprovalText(toolName, parameters, progressLine, forkSourceLine) + suffix
+    return truncateCardText(text, TG_MESSAGE_MAX_LEN), buildToolApprovalKeyboard(chatID)

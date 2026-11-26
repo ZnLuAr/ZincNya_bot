@@ -265,6 +265,8 @@ async def _runLLMPipeline(
                 bot=context.bot, botData=context.bot_data,
                 autoMode=autoMode, opsList=opsList,
             ),
+            # 工具审批等能力主动发消息用的 Bot 实例
+            bot=context.bot,
             taskID=taskID,
             # console 模式没有状态卡，工厂返回 None，循环不做运行中展示
             progressCallback=makeProgressReporter(context, statusCards, request, taskID),

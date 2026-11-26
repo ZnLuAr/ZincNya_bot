@@ -171,7 +171,7 @@ class _TaskDouble:
         self.capabilities: list = []
         self.results: list[OperationResult] = []
 
-    async def __call__(self, request, *, capabilities, feedback="", taskID="", progressCallback=None):
+    async def __call__(self, request, *, capabilities, feedback="", taskID="", progressCallback=None, bot=None):
         self.callCount += 1
         self.request = request
         self.taskID = taskID

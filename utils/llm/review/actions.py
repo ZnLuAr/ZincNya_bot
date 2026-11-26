@@ -154,6 +154,8 @@ async def reviewRetry(
             request, bot=bot, botData=botData, autoMode=autoMode, opsList=opsList,
             respectAutoApprove=False,
         ),
+        # 分叉任务同样可能调用需审批工具，Bot 实例要能到达票据投卡
+        bot=bot,
         taskID=taskID,
         fork=ForkStart(
             parentContextID=forkOf["contextID"],

@@ -47,6 +47,8 @@ class TaskInfo:
     操作开始前检查，模型无法清除。
     contextID 在工作上下文创建后由任务入口回填；sourceTaskID / sourceOperationIndex
     标记分叉来源（空 / 0 表示非分叉任务），供审核卡展示来源。
+    bot 是入口注入的 Bot 实例（运行期资源，stopEvent 先例）：审批投卡等能力
+    主动发消息用；控制台评估等入口不传，相关能力自行降级。
     """
 
     taskID: str
@@ -58,6 +60,7 @@ class TaskInfo:
     sourceTaskID: str = ""
     sourceOperationIndex: int = 0
     stopEvent: asyncio.Event = field(default_factory=asyncio.Event)
+    bot: object | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,6 +95,9 @@ class OperationRecord:
 
     operation: Operation
     result: OperationResult
+    # 产出该记录的任务。分叉任务从父任务继承的记录仍归属父任务——上下文存储
+    # 按行归属查档，重试分叉要按这个归属定位，不能想当然用当前任务 ID
+    taskID: str = ""
 
 
 
@@ -99,7 +105,7 @@ class OperationRecord:
 @dataclass(frozen=True, kw_only=True)
 class Capability:
     """
-    一种操作能力交给循环的三样东西。
+    一种操作能力交给循环的四样东西。
 
     describe(task) -> str
         给模型看的说明，任务开始时取一次；返回空串表示本任务不提供该能力。
@@ -107,12 +113,18 @@ class Capability:
         无副作用地判断一次操作是否合法；合法返回 None，否则返回给模型看的原因。
     handle(operation, task) -> OperationResult
         执行或送审，交回实际结果。只会在同批操作全部通过 validate 之后被调用。
+    presubmit(operations, task) -> None（可选）
+        整批操作全部通过校验后、按序处理前，每个在本批出现的能力被调用一次，
+        拿到本批属于它的全部操作（index 已预分配）。用于处理开始前的准备
+        （如工具审批先整批投卡、不逐个等待）；抛出的异常由循环记 WARNING 后
+        照常处理。缺省 None 表示无需准备。
     """
 
     name: str
     describe: Callable[[TaskInfo], str]
     validate: Callable[[dict, TaskInfo], Awaitable[str | None]]
     handle: Callable[[Operation, TaskInfo], Awaitable[OperationResult]]
+    presubmit: Callable[[tuple[Operation, ...], TaskInfo], Awaitable[None]] | None = None
 
 
 

@@ -35,6 +35,7 @@ from .knowledgeCmd import _handleKnowledgeCommand
 from .memoryCmd import _handleMemoryCommand
 from .taskCmd import handleTaskCommand
 from .contextCmd import handleContextCommand
+from .approvalCmd import handleApprovalCommand
 from .._helpRender import renderSubcommands
 from .review.consoleReview import handleConsoleReview
 
@@ -54,6 +55,7 @@ _LLM_SUBCOMMANDS = {
     "tasks": "列出运行中的 LLM 任务",
     "stop <taskID>": "停止一个运行中的任务（taskID 支持唯一前缀）",
     "context [show|delete <id|chatID>]": "查看 / 删除工作上下文（无参数列出可翻页）",
+    "approval [force|unforce <tool>]": "查看 / 收紧 AFC 工具的人工审批要求",
 }
 
 
@@ -145,6 +147,9 @@ async def execute(app, args):
             else:
                 print(f"视觉模型：{getVisionModel()}\n")
 
+        case "help":
+            print(renderSubcommands("/llm 可用的子命令有", _LLM_SUBCOMMANDS))
+
         case "trigger":
             modeNames = {"mention": "群聊触发需要 @", "keyword": "群聊触发需要 @ 或关键词"}
             if not rest:
@@ -195,6 +200,9 @@ async def execute(app, args):
         case "context":
             await handleContextCommand(rest, app)
 
+        case "approval":
+            await handleApprovalCommand(rest, app)
+
         case "knowledge":
             await _handleKnowledgeCommand(rest)
 
@@ -240,6 +248,7 @@ def getHelp():
             "/llm context [--page <n>]            查看工作上下文列表（--page 翻页）\n"
             "/llm context show <id|chatID>        查看单个上下文的任务与操作记录\n"
             "/llm context delete <id|chatID>      删除一个工作上下文（含任务与记录）\n"
+            "/llm approval [force|unforce <tool>] 查看 / 收紧 AFC 工具的人工审批要求\n"
         ),
         "example": (
             "/llm status                          查看当前配置\n"

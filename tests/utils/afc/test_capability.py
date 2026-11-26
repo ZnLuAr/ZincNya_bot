@@ -19,6 +19,13 @@ from utils.afc.capability import (
     _describe,
     _validate,
     _handle,
+    _presubmit,
+)
+from utils.llm.review.approval import (
+    DECISION_APPROVED,
+    DECISION_CANCELLED,
+    DECISION_EXPIRED,
+    DELIVERY_FAILED,
 )
 
 
@@ -55,6 +62,12 @@ def _operation(args: dict) -> Operation:
     return Operation(index=1, name=TOOL_CAPABILITY_NAME, args=args)
 
 
+def _record(index: int):
+    """basis.records 里的操作记录替身（_presubmit 只读 operation.index）。"""
+    from types import SimpleNamespace
+    return SimpleNamespace(operation=Operation(index=index, name="message", args={}, modelCall=1))
+
+
 
 
 class TestRegisterToolCapability:
@@ -73,6 +86,7 @@ class TestRegisterToolCapability:
         assert registered[0].describe is _describe
         assert registered[0].validate is _validate
         assert registered[0].handle is _handle
+        assert registered[0].presubmit is _presubmit
 
     def test_register_twice_keeps_single_entry(self, isolatedCapabilities):
         registerToolCapability()
@@ -197,6 +211,157 @@ class TestHandle:
             result = await _handle(_operation({"name": "calc.calculate", "parameters": {}}), _TASK)
 
         assert result is expected
+
+
+
+
+class TestPresubmit:
+    """测试 _presubmit：需审批的工具操作建票据，免审的不建"""
+
+    async def test_submits_ticket_for_required_tool(self):
+        operation = _operation({"name": "web.read", "parameters": {"url": "https://example.com"}})
+
+        with patch("utils.afc.capability.isApprovalRequired", return_value=True), \
+             patch("utils.afc.capability.takeTaskBasis", return_value=None), \
+             patch("utils.afc.capability.submitToolApproval", new=AsyncMock()) as mockSubmit:
+            await _presubmit((operation,), _TASK)
+
+        args, kwargs = mockSubmit.await_args
+        assert args == (_TASK,)
+        assert kwargs["operation"] is operation
+        assert kwargs["toolName"] == "web.read"
+        assert kwargs["anchorIndex"] == 0
+
+    async def test_skips_free_tool(self):
+        operation = _operation({"name": "calc.calculate", "parameters": {}})
+
+        with patch("utils.afc.capability.isApprovalRequired", return_value=False), \
+             patch("utils.afc.capability.submitToolApproval", new=AsyncMock()) as mockSubmit:
+            await _presubmit((operation,), _TASK)
+
+        mockSubmit.assert_not_awaited()
+
+    async def test_approval_gate_uses_tool_name_not_call_name(self):
+        """接缝：判定按纯工具名查（manifest / afcTools.json 的 key 域），而操作里
+        写的是「工具名.函数名」完整调用名——曾因直接传调用名导致门控永远判免审。"""
+        import utils.afc.toolManager as toolManager
+        operation = _operation({"name": "web.fetch", "parameters": {}})
+
+        with patch.object(toolManager, "loadBuiltinAfcTools", return_value={"web": {"requiresApproval": True}}), \
+             patch.object(toolManager, "loadCustomAfcTools", return_value={}), \
+             patch.object(toolManager, "loadAfcToolsConfig", return_value={}), \
+             patch.object(toolManager, "_afcToolsConfigCache", None), \
+             patch.object(toolManager, "_approvalManifestCache", None), \
+             patch("utils.afc.capability.takeTaskBasis", return_value=None), \
+             patch("utils.afc.capability.submitToolApproval", new=AsyncMock()) as mockSubmit:
+            await _presubmit((operation,), _TASK)
+
+        mockSubmit.assert_awaited_once()
+
+    async def test_anchor_index_from_basis_records(self):
+        """anchorIndex 取 presubmit 时点任务记录的最大操作序号。"""
+        from types import SimpleNamespace
+        basis = SimpleNamespace(records=[_record(1), _record(3), _record(2)])
+
+        with patch("utils.afc.capability.isApprovalRequired", return_value=True), \
+             patch("utils.afc.capability.takeTaskBasis", return_value=basis), \
+             patch("utils.afc.capability.submitToolApproval", new=AsyncMock()) as mockSubmit:
+            await _presubmit((_operation({"name": "web.read"}),), _TASK)
+
+        assert mockSubmit.await_args.kwargs["anchorIndex"] == 3
+
+    async def test_anchor_index_zero_for_empty_records(self):
+        from types import SimpleNamespace
+        basis = SimpleNamespace(records=[])
+
+        with patch("utils.afc.capability.isApprovalRequired", return_value=True), \
+             patch("utils.afc.capability.takeTaskBasis", return_value=basis), \
+             patch("utils.afc.capability.submitToolApproval", new=AsyncMock()) as mockSubmit:
+            await _presubmit((_operation({"name": "web.read"}),), _TASK)
+
+        assert mockSubmit.await_args.kwargs["anchorIndex"] == 0
+
+    async def test_submits_each_required_operation(self):
+        """同批多个需审批操作各自建票据（整批投卡、不逐个等待）。"""
+        operations = (
+            _operation({"name": "web.read", "parameters": {}}),
+            Operation(index=2, name=TOOL_CAPABILITY_NAME, args={"name": "web.read", "parameters": {}}),
+        )
+
+        with patch("utils.afc.capability.isApprovalRequired", return_value=True), \
+             patch("utils.afc.capability.takeTaskBasis", return_value=None), \
+             patch("utils.afc.capability.submitToolApproval", new=AsyncMock()) as mockSubmit:
+            await _presubmit(operations, _TASK)
+
+        assert mockSubmit.await_count == 2
+        assert mockSubmit.await_args_list[0].kwargs["operation"] is operations[0]
+        assert mockSubmit.await_args_list[1].kwargs["operation"] is operations[1]
+
+
+
+
+class TestHandleWithTicket:
+    """测试 _handle 的审批分支：有票据先等裁决，按裁决分流"""
+
+    async def test_free_tool_runs_directly(self):
+        """免审操作无票据：直接执行，不进入裁决等待。"""
+        expected = OperationResult(status=OperationStatus.DONE, modelText="2")
+
+        with patch("utils.afc.capability.takeTaskTicket", return_value=None), \
+             patch("utils.afc.capability.runTool", new=AsyncMock(return_value=expected)) as mockRun:
+            result = await _handle(_operation({"name": "calc.calculate", "parameters": {}}), _TASK)
+
+        assert result is expected
+        mockRun.assert_awaited_once_with("calc.calculate", {})
+
+    async def test_approved_runs_tool(self):
+        ticket = object()
+        expected = OperationResult(status=OperationStatus.DONE, modelText="ok")
+        parameters = {"url": "https://example.com"}
+
+        with patch("utils.afc.capability.takeTaskTicket", return_value=ticket), \
+             patch("utils.afc.capability.awaitToolApproval", new=AsyncMock(return_value=DECISION_APPROVED)) as mockAwait, \
+             patch("utils.afc.capability.runTool", new=AsyncMock(return_value=expected)) as mockRun:
+            result = await _handle(_operation({"name": "web.read", "parameters": parameters}), _TASK)
+
+        assert result is expected
+        mockAwait.assert_awaited_once_with(ticket, _TASK.stopEvent)
+        mockRun.assert_awaited_once_with("web.read", parameters)
+
+    async def test_cancelled_skips(self):
+        with patch("utils.afc.capability.takeTaskTicket", return_value=object()), \
+             patch("utils.afc.capability.awaitToolApproval", new=AsyncMock(return_value=DECISION_CANCELLED)), \
+             patch("utils.afc.capability.runTool", new=AsyncMock()) as mockRun:
+            result = await _handle(_operation({"name": "web.read", "parameters": {}}), _TASK)
+
+        assert result.status == OperationStatus.SKIPPED
+        assert "取消" in result.modelText
+        mockRun.assert_not_awaited()
+
+    async def test_expired_skips(self):
+        with patch("utils.afc.capability.takeTaskTicket", return_value=object()), \
+             patch("utils.afc.capability.awaitToolApproval", new=AsyncMock(return_value=DECISION_EXPIRED)):
+            result = await _handle(_operation({"name": "web.read", "parameters": {}}), _TASK)
+
+        assert result.status == OperationStatus.SKIPPED
+        assert "过期" in result.modelText
+
+    async def test_stopped_skips(self):
+        with patch("utils.afc.capability.takeTaskTicket", return_value=object()), \
+             patch("utils.afc.capability.awaitToolApproval", new=AsyncMock(return_value="stopped")):
+            result = await _handle(_operation({"name": "web.read", "parameters": {}}), _TASK)
+
+        assert result.status == OperationStatus.SKIPPED
+        assert "停止" in result.modelText
+
+    async def test_delivery_failed_records_failure(self):
+        """投递失败记 FAILED：回传模型自行换路，不是跳过。"""
+        with patch("utils.afc.capability.takeTaskTicket", return_value=object()), \
+             patch("utils.afc.capability.awaitToolApproval", new=AsyncMock(return_value=DELIVERY_FAILED)):
+            result = await _handle(_operation({"name": "web.read", "parameters": {}}), _TASK)
+
+        assert result.status == OperationStatus.FAILED
+        assert "投递失败" in result.modelText
 
 
 

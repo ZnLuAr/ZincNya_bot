@@ -19,6 +19,8 @@ AFC 工具状态管理器。
 - 本模块不 import registry / executor，保持单向依赖，避免循环。
 - 没有写过开关的工具默认启用；内置工具可以在 manifest 里写 "defaultEnabled": false
   改成默认停用（会主动访问外部网络的 web 就是这样），由 ops 显式启用。
+- 人工审批的判定与启用同构：manifest 可声明 "requiresApproval": true，ops 在
+  afcTools.json 里写 "requireApproval" 只能收紧不能放宽；判定走 isApprovalRequired()。
 - isAfcToolEnabled() 只读 JSON 状态文件，不 import 任何工具代码。
 - getAllAfcTools() 也只读三个 JSON + 扫描目录发现 local-draft，不 import 工具代码。
 """
@@ -40,6 +42,7 @@ _TOOLS_DIR_REL = os.path.join("utils", "afc", "tools")
 # 模块缓存，逐工具查询启用状态时只读一次盘
 _afcToolsConfigCache = None     # data/afcTools.json 的内存缓存
 _builtinDefaultsCache = None    # {内置工具名: 没写过开关时是否启用}，取自 afcToolsBuiltin.json
+_approvalManifestCache = None   # {工具名: manifest 是否声明审批}，builtin + custom 合并
 
 
 
@@ -119,14 +122,15 @@ def saveCustomAfcTools(config: dict) -> bool:
 
 def invalidateAfcToolsCache() -> None:
     """
-    清空模块级缓存，强制下次 isAfcToolEnabled() 重新读盘
+    清空模块级缓存，强制下次 isAfcToolEnabled() / isApprovalRequired() 重新读盘
 
     saveAfcToolsConfig() 内部会自动调用；CLI 命令写入后也应显式调用，
     确保同进程内状态一致。
     """
-    global _afcToolsConfigCache, _builtinDefaultsCache
+    global _afcToolsConfigCache, _builtinDefaultsCache, _approvalManifestCache
     _afcToolsConfigCache = None
     _builtinDefaultsCache = None
+    _approvalManifestCache = None
 
 
 
@@ -171,6 +175,68 @@ def _manifestDefaultEnabled(manifest) -> bool:
     return manifest.get("defaultEnabled", True) is not False
 
 
+def isApprovalRequired(toolName: str) -> bool:
+    """
+    单一权威来源：判定一次工具调用是否需要人工审批
+
+    判定 = manifest 声明 requiresApproval OR afcTools.json 的 requireApproval 收紧，
+    ops 只能收紧不能放宽——OR 判定保证了 manifest 声明的工具无法被放宽成免审。
+
+    缓存模式与 isAfcToolEnabled 一致：首次调用读一次盘进模块级缓存，之后查内存。
+    缓存失效由 invalidateAfcToolsCache() 负责。
+
+    参数:
+        toolName: 工具名（如 "weather" / "calc"）
+
+    返回:
+        True 表示需要审批，False 表示免审
+    """
+    global _afcToolsConfigCache, _approvalManifestCache
+    if _afcToolsConfigCache is None:
+        _afcToolsConfigCache = loadAfcToolsConfig()
+    if _approvalManifestCache is None:
+        declarations = {
+            name: _manifestRequiresApproval(manifest)
+            for name, manifest in loadBuiltinAfcTools().items()
+        }
+        for name, customData in loadCustomAfcTools().items():
+            declarations[name] = _manifestRequiresApproval(customData.get("manifest", {}))
+        _approvalManifestCache = declarations
+
+    if _approvalManifestCache.get(toolName, False):
+        return True
+    return _afcToolsConfigCache.get(toolName, {}).get("requireApproval", False) is True
+
+
+def _manifestRequiresApproval(manifest) -> bool:
+    """manifest 声明的是否需要人工审批；没写或格式不对时为 False（默认免审）。"""
+    if not isinstance(manifest, dict):
+        return False
+    return manifest.get("requiresApproval", False) is True
+
+
+def setApprovalRequired(toolName: str, required: bool) -> bool:
+    """
+    写入 / 撤销 ops 对某个工具的审批收紧（读改写 data/afcTools.json，原子写）
+
+    只动 requireApproval 字段，enabled 等其余条目原样保留；写入成功后缓存失效，
+    即时生效。撤销收紧（required=False）不能放宽 manifest 声明——isApprovalRequired
+    的 OR 判定保证了这一点。
+
+    参数:
+        toolName: 工具名
+        required: True 收紧为需审批，False 撤销收紧
+
+    返回:
+        bool: 是否保存成功
+    """
+    config = loadAfcToolsConfig()
+    entry = dict(config.get(toolName, {}))
+    entry["requireApproval"] = bool(required)
+    config[toolName] = entry
+    return saveAfcToolsConfig(config)
+
+
 
 
 def getAllAfcTools() -> dict:
@@ -179,9 +245,12 @@ def getAllAfcTools() -> dict:
 
     返回格式：
     {
-      "weather":  {"enabled": True,  "source": "builtin",    "manifest": {...}},
-      "timezone": {"enabled": True,  "source": "github:...", "manifest": {...}},
-      "draft1":   {"enabled": True,  "source": "local-draft","manifest": None},
+      "weather":  {"enabled": True, "source": "builtin", "manifest": {...},
+                   "approvalDeclared": False, "approvalForced": False, "requiresApproval": False},
+      "timezone": {"enabled": True, "source": "github:...", "manifest": {...},
+                   "approvalDeclared": False, "approvalForced": False, "requiresApproval": False},
+      "draft1":   {"enabled": True, "source": "local-draft", "manifest": None,
+                   "approvalDeclared": False, "approvalForced": False, "requiresApproval": False},
     }
 
     数据来源：只读三个 JSON 文件 + 扫描 utils/afc/tools/ 目录发现 local-draft，
@@ -202,6 +271,9 @@ def getAllAfcTools() -> dict:
             "enabled": toolsConfig.get(toolName, {}).get("enabled", _manifestDefaultEnabled(manifest)),
             "source": manifest.get("source", "builtin"),
             "manifest": manifest,
+            "approvalDeclared": _manifestRequiresApproval(manifest),
+            "approvalForced": toolsConfig.get(toolName, {}).get("requireApproval", False) is True,
+            "requiresApproval": _isApprovalRequiredRaw(toolsConfig, manifest, toolName),
         }
 
     # 2. 第三方工具（来源 custom，可覆盖同名 builtin）
@@ -213,6 +285,9 @@ def getAllAfcTools() -> dict:
             "enabled": toolsConfig.get(toolName, {}).get("enabled", customData.get("enabled", True)),
             "source": customData.get("source", "custom"),
             "manifest": manifest,
+            "approvalDeclared": _manifestRequiresApproval(manifest),
+            "approvalForced": toolsConfig.get(toolName, {}).get("requireApproval", False) is True,
+            "requiresApproval": _isApprovalRequiredRaw(toolsConfig, manifest, toolName),
         }
 
     # 3. local-draft：目录存在但既非 builtin 也非 custom
@@ -230,9 +305,19 @@ def getAllAfcTools() -> dict:
                 "enabled": toolsConfig.get(entry, {}).get("enabled", True),
                 "source": "local-draft",
                 "manifest": None,
+                "approvalDeclared": False,
+                "approvalForced": toolsConfig.get(entry, {}).get("requireApproval", False) is True,
+                "requiresApproval": _isApprovalRequiredRaw(toolsConfig, None, entry),
             }
 
     return result
+
+
+def _isApprovalRequiredRaw(toolsConfig: dict, manifest, toolName: str) -> bool:
+    """不经缓存的审批判定，供 getAllAfcTools 展示用；语义与 isApprovalRequired 一致。"""
+    if _manifestRequiresApproval(manifest):
+        return True
+    return toolsConfig.get(toolName, {}).get("requireApproval", False) is True
 
 
 

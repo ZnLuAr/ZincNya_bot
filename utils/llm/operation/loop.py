@@ -205,11 +205,41 @@ async def runTask(
             await _logRejected(task, modelCalls, maxModelCalls, rejectReason)
             continue
 
+        # ── 整批校验通过：预构造本批操作（index 在此确定），能力先行准备 ──
+        operations = tuple(
+            Operation(index=nextIndex + i, name=name, args=args, modelCall=modelCalls)
+            for i, (name, args) in enumerate(batch.operations)
+        )
+        nextIndex += len(operations)
+
+        if task.stopEvent.is_set():
+            # 校验的 await 间隙里，任务的运行可能收到停止信号，
+            # 在此先于 presubmit 挡住审批投递，避免投出永远不会被等待的审批卡
+            await _logStopped(task, modelCalls, maxModelCalls, "整批校验通过后")
+            return _outcome(TaskStatus.STOPPED, "整批校验通过后收到停止信号")
+
+        # pre-submit：本批的每个能力调用请求，在校验通过后，成批送去审批
+        # 能力内部自行兜底，异常只记 WARNING、不阻断本批处理。
+        batchByCapability: dict[str, list[Operation]] = {}
+        for operation in operations:
+            batchByCapability.setdefault(operation.name, []).append(operation)
+        for name, capabilityOperations in batchByCapability.items():
+            presubmit = active[name].presubmit
+            if presubmit is None:
+                continue
+            try:
+                await presubmit(tuple(capabilityOperations), task)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                await logSystemEvent(
+                    "LLM 能力准备异常", f"task={task.taskID}, capability={name}",
+                    LogLevel.WARNING, exception=e,
+                )
+
         # ── 按序处理：前一个没成功，后面的不再开始 ──
         batchSucceeded = True
-        for name, args in batch.operations:
-            operation = Operation(index=nextIndex, name=name, args=args, modelCall=modelCalls)
-            nextIndex += 1
+        for operation in operations:
             stoppedBeforeExecution = False
 
             if not batchSucceeded:
@@ -231,9 +261,9 @@ async def runTask(
                     stoppedBeforeExecution = True
                     result = OperationResult(status=OperationStatus.SKIPPED)
                 else:
-                    result = await _handleOne(active[name], operation, task)
+                    result = await _handleOne(active[operation.name], operation, task)
 
-            record = OperationRecord(operation=operation, result=result)
+            record = OperationRecord(operation=operation, result=result, taskID=task.taskID)
             records.append(record)
             renderRecords.append(record)
             if recordsOut is not None:

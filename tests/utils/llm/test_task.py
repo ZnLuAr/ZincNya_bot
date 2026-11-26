@@ -295,6 +295,21 @@ async def test_run_task_identity_comes_from_request(modelEnv):
     assert str(UUID(outcome.contextID)) == outcome.contextID
 
 
+async def test_run_request_bot_reaches_task_info(modelEnv):
+    """runRequest 的 bot 参数进入任务信息：能力（如工具审批投卡）主动发消息要用"""
+    handled = []
+    modelEnv.outputs = [_batch({"op": "probe"})]
+    bot = SimpleNamespace(send_message=AsyncMock())
+
+    outcome = await runRequest(
+        _request(), capabilities=[_probeCapability("probe", handled)], bot=bot,
+    )
+
+    assert outcome.status == TaskStatus.COMPLETED
+    [(_, task)] = handled
+    assert task.bot is bot
+
+
 async def test_run_task_prepare_failure_is_reported_in_outcome(modelEnv):
     """准备模型输入抛异常时不向外抛：任务失败，error 是原异常，没有请求过模型"""
     error = RuntimeError("context unavailable")
@@ -623,7 +638,6 @@ async def test_runRequestHistoryReadFailureDegradesToNoBlock(modelEnv, contextSt
         if "历史读取失败" in call.args[0]
     ]
     assert len(degradations) == 1
-
 
 
 # --- 原聊天按位置补新 ---

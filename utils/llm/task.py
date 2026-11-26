@@ -51,6 +51,7 @@ from utils.llm.operation import (
     listCapabilities,
     runTask,
 )
+from utils.llm.review.approval import discardTaskTickets
 
 
 
@@ -194,6 +195,7 @@ def _makeCompactor(store, contextID: str, taskID: str, modelInput: ModelInput):
             summary=OperationRecord(
                 operation=operation,
                 result=OperationResult(status=OperationStatus.DONE, modelText=summaryText),
+                taskID=taskID,
             ),
             kept=tuple(records[len(records) - keepRender:]),
         )
@@ -255,6 +257,7 @@ async def runRequest(
     taskID: str = "",
     fork: ForkStart | None = None,
     progressCallback=None,
+    bot=None,
 ) -> TaskOutcome:
     """
     为一个请求运行操作循环。
@@ -273,6 +276,8 @@ async def runRequest(
                 的记录交给操作循环当作已有进度持续渲染
         progressCallback: 透传给操作循环的进度回调（每次模型调用后触发），
                 状态卡层用它改写运行中的卡片
+        bot: 入口注入的 Bot 实例（stopEvent 同例的运行期资源），审批投卡等
+                能力主动发消息用；控制台评估等入口不传，相关能力自行降级
 
     每个请求建立工作上下文并保存执行前后的操作与结束状态；includeContext=True
     时共享聊天的当前上下文，同上下文的任务串行执行，前序任务的操作记录注入
@@ -291,6 +296,7 @@ async def runRequest(
         # 若任务不是 Fork，则视为没有源上下文，并且源上下文索引置为 0
         sourceTaskID=fork.sourceTaskID if fork is not None else "",
         sourceOperationIndex=fork.sourceOperationIndex if fork is not None else 0,
+        bot=bot,
     )
 
     # 创建上下文，及其之前的验证工作。
@@ -399,7 +405,7 @@ async def runRequest(
                         fork.modelInput,
                         userContent=appendToUserContent(fork.modelInput.userContent, fork.retryNote),
                     )
-                registerTaskBasis(task.taskID, contextID, modelInput, liveRecords)
+                registerTaskBasis(task.taskID, contextID, modelInput, liveRecords, request=request)
             except asyncio.CancelledError:
                 await _finishInterrupted(store, task.taskID, modelCalls)
                 raise
@@ -444,6 +450,13 @@ async def runRequest(
                     )
         finally:
             unregisterTask(task.taskID)
+            # 清掉未被 handle 消费的审批票据（前序失败被 SKIPPED 的工具操作），
+            # 卡片标注是尽力而为；任务被取消时不再等待（await 会立刻再抛），
+            # 此路清不掉的残留条目仅存于内存，重启即失，卡片点击按失效处理
+            try:
+                await discardTaskTickets(task.taskID)
+            except asyncio.CancelledError:
+                raise
 
         outcome = replace(outcome, taskID=task.taskID, contextID=contextID)
         finalWrite = asyncio.create_task(store.finishTask(task.taskID, outcome.status.value, outcome.modelCalls))

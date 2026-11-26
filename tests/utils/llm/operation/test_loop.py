@@ -78,10 +78,11 @@ def _result(status=OperationStatus.DONE, modelText="") -> OperationResult:
     return OperationResult(status=status, modelText=modelText)
 
 
-def _record(index, name="echo", args=None, status=OperationStatus.DONE, modelText="", modelCall=1) -> OperationRecord:
+def _record(index, name="echo", args=None, status=OperationStatus.DONE, modelText="", modelCall=1, taskID="") -> OperationRecord:
     return OperationRecord(
         operation=Operation(index=index, name=name, args=args or {}, modelCall=modelCall),
         result=_result(status, modelText),
+        taskID=taskID,
     )
 
 
@@ -139,18 +140,22 @@ class _FakeModel:
 
 
 class _FakeCapability:
-    """记下收到的调用；validate / handle 的行为由传入的同步函数决定。"""
+    """记下收到的调用；validate / handle / presubmit 的行为由传入的同步函数决定。"""
 
-    def __init__(self, name="echo", *, description=_ECHO_DESCRIPTION, validate=None, handle=None):
+    def __init__(self, name="echo", *, description=_ECHO_DESCRIPTION, validate=None, handle=None, presubmit=None):
         self.name = name
         self.description = description
         self.describedTasks = []
         self.validated = []
         self.handled = []
+        self.presubmitted = []
         self._validate = validate or (lambda args, task: None)
         self._handle = handle or (
             lambda operation, task: _result(modelText=f"收到 {operation.args.get('v', '')}")
         )
+        # presubmit 传 True 提供记录型准备函数；传 callable 则记录外再执行它（可抛异常）
+        self.trackPresubmit = presubmit is not None
+        self._presubmitBehavior = presubmit if callable(presubmit) else None
 
     @property
     def handledValues(self) -> list:
@@ -169,11 +174,25 @@ class _FakeCapability:
             self.handled.append((operation, task))
             return self._handle(operation, task)
 
+        if not self.trackPresubmit:
+            return Capability(
+                name=self.name,
+                describe=_describe,
+                validate=_validateArgs,
+                handle=_handleOperation,
+            )
+
+        async def _presubmitOperations(operations, task):
+            self.presubmitted.append((operations, task))
+            if self._presubmitBehavior is not None:
+                return self._presubmitBehavior(operations, task)
+
         return Capability(
             name=self.name,
             describe=_describe,
             validate=_validateArgs,
             handle=_handleOperation,
+            presubmit=_presubmitOperations,
         )
 
 
@@ -193,7 +212,7 @@ async def test_runTaskCompletesInOneCall():
     assert outcome.modelCalls == 1
     assert outcome.detail == ""
     assert outcome.error is None
-    assert outcome.records == (_record(1, args={"v": "a"}, modelText="收到 a"),)
+    assert outcome.records == (_record(1, args={"v": "a"}, modelText="收到 a", taskID="t1"),)
     # 首次调用没有记录也没有未执行原因
     assert model.appendices == [""]
 
@@ -337,7 +356,7 @@ async def test_outcomeRecordsExcludeInheritedPrefix():
     )
 
     assert outcome.records == (
-        _record(2, args={"v": "a"}, modelText="收到 a", modelCall=1),
+        _record(2, args={"v": "a"}, modelText="收到 a", modelCall=1, taskID="t1"),
     )
 
 
@@ -739,6 +758,119 @@ async def test_runTaskNextBatchRunsAfterFailedBatch():
         OperationStatus.DONE,
     ]
     assert outcome.status == TaskStatus.COMPLETED
+
+
+
+
+# ===========================================================================
+# 能力准备（presubmit）
+# ===========================================================================
+
+async def test_presubmitRunsOncePerCapabilityWithBatchOperations():
+    """整批校验通过后，每个在本批出现的能力收到一次 presubmit，拿到本批属于它的全部操作（index 已预分配）。"""
+    task = _task()
+    echo = _FakeCapability("echo", presubmit=True)
+    tool = _FakeCapability("tool", description="【tool】工具能力", presubmit=True)
+    model = _FakeModel(_batch(_op(v="a"), _op("tool", v="b"), _op(v="c"), end=True))
+
+    outcome = await runTask(task=task, capabilities=[echo.build(), tool.build()], callModel=model)
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert len(echo.presubmitted) == 1
+    assert len(tool.presubmitted) == 1
+
+    echoOperations, echoTask = echo.presubmitted[0]
+    toolOperations, _ = tool.presubmitted[0]
+    assert [(op.index, op.args["v"]) for op in echoOperations] == [(1, "a"), (3, "c")]
+    assert [(op.index, op.args["v"]) for op in toolOperations] == [(2, "b")]
+    assert echoTask is task
+    # presubmit 拿到的操作与随后处理的操作 index 一致
+    assert [op.index for op, _ in echo.handled] == [1, 3]
+
+
+async def test_presubmitRunsBeforeAnyHandle():
+    events = []
+
+    def _presubmit(operations, task2):
+        events.append("presubmit")
+
+    def _handle(operation, task2):
+        events.append(f"handle #{operation.index}")
+        return _result()
+
+    capability = _FakeCapability(presubmit=_presubmit, handle=_handle)
+    model = _FakeModel(_batch(_op(v="a"), _op(v="b"), end=True))
+
+    await runTask(task=_task(), capabilities=[capability.build()], callModel=model)
+
+    assert events == ["presubmit", "handle #1", "handle #2"]
+
+
+async def test_presubmitSkippedForRejectedBatch():
+    """被拒的批次（校验不通过 / 格式错误）不触发 presubmit，也不占 index"""
+    capability = _FakeCapability(validate=_validateByValue({"b": "v 不能是 b"}), presubmit=True)
+    model = _FakeModel(
+        "没有操作块",
+        _batch(_op(v="a"), _op(v="b"), end=True),
+        _batch(_op(v="c"), end=True),
+    )
+
+    outcome = await runTask(task=_task(), capabilities=[capability.build()], callModel=model)
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert len(capability.presubmitted) == 1
+    prepared, _ = capability.presubmitted[0]
+    assert [op.index for op in prepared] == [1]
+
+
+async def test_presubmitExceptionLogsWarningAndContinues(mockLog):
+    """presubmit 抛异常只记 WARNING，不阻断本批处理（能力内部把失败记进票据）"""
+    error = RuntimeError("投卡失败")
+
+    def _presubmit(operations, task2):
+        raise error
+
+    capability = _FakeCapability(presubmit=_presubmit)
+    model = _FakeModel(_batch(_op(v="a"), end=True))
+
+    outcome = await runTask(task=_task(), capabilities=[capability.build()], callModel=model)
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert capability.handledValues == ["a"]
+    errorCalls = [c for c in mockLog.await_args_list if c.args[0] == "LLM 能力准备异常"]
+    assert len(errorCalls) == 1
+    assert errorCalls[0].args[2] == LogLevel.WARNING
+    assert errorCalls[0].kwargs["exception"] is error
+
+
+async def test_presubmitSkippedWhenStopSetAfterValidation():
+    """校验的 await 间隙里收到停止信号：先于 presubmit 挡住，不投出没人等待的准备产物"""
+    task = _task()
+
+    def _validate(args, task2):
+        task.stopEvent.set()
+        return None
+
+    capability = _FakeCapability(validate=_validate, presubmit=True)
+    model = _FakeModel(_batch(_op(v="a"), end=True))
+
+    outcome = await runTask(task=task, capabilities=[capability.build()], callModel=model)
+
+    assert outcome.status == TaskStatus.STOPPED
+    assert outcome.detail == "整批校验通过后收到停止信号"
+    assert capability.presubmitted == []
+    assert capability.handled == []
+
+
+async def test_presubmitCancelledErrorPropagates():
+    def _presubmit(operations, task2):
+        raise asyncio.CancelledError()
+
+    capability = _FakeCapability(presubmit=_presubmit)
+    model = _FakeModel(_batch(_op(v="a"), end=True))
+
+    with pytest.raises(asyncio.CancelledError):
+        await runTask(task=_task(), capabilities=[capability.build()], callModel=model)
 
 
 

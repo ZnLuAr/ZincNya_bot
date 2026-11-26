@@ -40,6 +40,7 @@ def isolatedState(tmp_path, monkeypatch):
     monkeypatch.setattr(toolManager, "_AFCTOOLS_CUSTOM_PATH", customPath)
     monkeypatch.setattr(toolManager, "_afcToolsConfigCache", None)
     monkeypatch.setattr(toolManager, "_builtinDefaultsCache", None)
+    monkeypatch.setattr(toolManager, "_approvalManifestCache", None)
 
     yield {
         "config": configPath,
@@ -49,6 +50,7 @@ def isolatedState(tmp_path, monkeypatch):
 
     monkeypatch.setattr(toolManager, "_afcToolsConfigCache", None)
     monkeypatch.setattr(toolManager, "_builtinDefaultsCache", None)
+    monkeypatch.setattr(toolManager, "_approvalManifestCache", None)
 
 
 class TestLoadSaveConfig:
