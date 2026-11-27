@@ -1,11 +1,12 @@
 """
-utils/llm/context/runtime.py
+utils/llm/execution.py
 
 运行中任务的登记与上下文执行权的调度。
 
 任务入口在任务开始运行时登记（持有 stopEvent），停止入口按 taskID 前缀定位并
 置位；同一上下文的任务经 executionSlot 串行执行，停止运行中的任务会同时作废
-该上下文已经排队但尚未开始的请求。
+该上下文已经排队但尚未开始的请求。工作上下文本身存在 utils/llm/context/，
+这里只管谁在跑、谁能跑、怎么停。
 """
 
 import asyncio

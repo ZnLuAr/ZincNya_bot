@@ -29,12 +29,13 @@ async def contextStore(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def cleanRuntimeState():
     """清空运行任务登记、上下文执行权与 basis 任务登记（模块级状态），避免跨用例泄漏。"""
-    from utils.llm.context import basis, runtime
+    from utils.llm import execution
+    from utils.llm.review import basis
 
-    runtime._runningTasks.clear()
-    runtime._contextGates.clear()
+    execution._runningTasks.clear()
+    execution._contextGates.clear()
     basis._taskBases.clear()
     yield
-    runtime._runningTasks.clear()
-    runtime._contextGates.clear()
+    execution._runningTasks.clear()
+    execution._contextGates.clear()
     basis._taskBases.clear()

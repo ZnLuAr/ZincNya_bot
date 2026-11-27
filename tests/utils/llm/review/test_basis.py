@@ -1,12 +1,12 @@
-"""basis 任务登记（utils/llm/context/basis.py）：登记与取用、共享记录列表、同 ID 覆盖、TTL 与容量淘汰。"""
+"""basis 任务登记（utils/llm/review/basis.py）：登记与取用、共享记录列表、同 ID 覆盖、TTL 与容量淘汰。"""
 
 import time
 
 from config import LLM_REVIEW_TTL_SECONDS
 
 from utils.llm.client import ModelInput
-from utils.llm.context import basis as basisModule
-from utils.llm.context.basis import registerTaskBasis, takeTaskBasis
+from utils.llm.review import basis as basisModule
+from utils.llm.review.basis import registerTaskBasis, takeTaskBasis
 from utils.llm.operation.types import (
     Operation,
     OperationRecord,

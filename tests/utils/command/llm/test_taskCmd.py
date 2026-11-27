@@ -10,19 +10,19 @@ import pytest
 
 from utils.command.llm._dispatch import execute
 from utils.command.llm.taskCmd import handleTaskCommand
-from utils.llm.context import runtime
-from utils.llm.context.runtime import registerTask
+from utils.llm import execution
+from utils.llm.execution import registerTask
 from utils.llm.operation.types import TaskInfo
 
 
 @pytest.fixture(autouse=True)
 def cleanRuntimeState():
     """本目录不在 tests/utils/llm/ 的 conftest 覆盖内，登记表就地清理。"""
-    runtime._runningTasks.clear()
-    runtime._contextGates.clear()
+    execution._runningTasks.clear()
+    execution._contextGates.clear()
     yield
-    runtime._runningTasks.clear()
-    runtime._contextGates.clear()
+    execution._runningTasks.clear()
+    execution._contextGates.clear()
 
 
 def _registerOne(taskID: str = "aaaaaaaa-1111", *, preview: str = "帮我看一下这段代码"):
@@ -92,4 +92,4 @@ async def test_dispatchRoutesTasksAndStop(monkeypatch, capsys):
 
     assert routed == [[], ["aaaaaaaa"]]
     assert capsys.readouterr().out == ""
-    assert runtime.listRunningTasks() == []
+    assert execution.listRunningTasks() == []

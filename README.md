@@ -214,6 +214,7 @@ ZincNya_bot/
 │   │   ├── state.py                # 运行时状态容器（审核队列、速率限制、防抖消息缓冲）
 │   │   ├── models.py               # 消息、任务请求、收集结果和审核展示的数据对象
 │   │   ├── task.py                 # 首次生成与审核重试共用的任务入口（准备模型输入，运行操作循环）
+│   │   ├── execution.py            # 运行任务的登记、停止信号与同上下文串行
 │   │   ├── statusCards.py          # 任务状态卡：开始前投递、结束后改写终态
 │   │   ├── backgroundBuilder.py    # 上下文组装（memory / knowledge / history / 扩展块）
 │   │   ├── messagePrep.py          # Telegram 消息正文、引用和身份提取
@@ -251,11 +252,13 @@ ZincNya_bot/
 │   │   │   ├── parser.py           # 模型输出里操作块的整批解析
 │   │   │   ├── prompt.py           # 给模型的协议说明与操作记录
 │   │   │   └── loop.py             # 顺序工作循环 runTask
-│   │   ├── context/                # 工作上下文
+│   │   ├── context/                # 工作上下文：聊天里累积的操作记录，一个任务从创建到闲置删除的一生
 │   │   │   ├── store.py            # 上下文、任务与加密操作记录的事务存储（含压缩重排）
-│   │   │   ├── basis.py            # 运行任务的输入与记录登记，供审核分叉重试复现当时条件
-│   │   │   ├── journal.py          # 存储初始化、执行前后保存适配与历史/聊天补入块渲染
-│   │   │   └── runtime.py          # 同上下文执行权串行与停止信号
+│   │   │   ├── journal.py          # 任务循环与存储之间的写适配（执行前后保存）
+│   │   │   ├── history.py          # 持久化操作记录渲染为模型输入里的历史块
+│   │   │   ├── chatSync.py         # 原聊天消息按位置补入模型输入
+│   │   │   ├── compaction.py       # 输入逼近容量时把前段记录压成摘要
+│   │   │   └── lifecycle.py        # 存储实例的安装与取得、闲置上下文的周期清理
 │   │   ├── capability/             # LLM 自带的能力：说明、校验与送出
 │   │   │   ├── message.py          # 发言：三态送出、错误分类与重发
 │   │   │   ├── memory.py           # 记忆操作：自动执行或送审
@@ -266,7 +269,8 @@ ZincNya_bot/
 │   │       ├── cards.py            # Telegram 审核卡的文字与键盘
 │   │       ├── console.py          # 控制台展示文字、重试产生的记忆操作入队
 │   │       ├── actions.py          # 批准 / 重试 / 补充反馈重试 / 取消 / 编辑
-│   │       └── approval.py         # 工具审批：票据存取、审批卡投递与等待裁决
+│   │       ├── approval.py         # 工具审批：票据存取、审批卡投递与等待裁决
+│   │       └── basis.py            # 审核分叉重试的复现材料：产生目标操作那次的模型输入与操作记录
 │   │
 │   ├── afc/                        # AFC 工具调用框架
 │   │   ├── registry.py             # 工具注册表（类型注解 + docstring → OpenAI schema）

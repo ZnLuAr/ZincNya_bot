@@ -41,7 +41,7 @@ from config import DATA_DIR
 from utils.llm.knowledge import initDatabase as initKnowledgeDB, getKnowledgeEntries, retrieveKnowledge
 from utils.llm.models import MessageInput, MessageOrigin, TaskRequest
 from utils.llm.task import collectOutput
-from utils.llm.context.journal import initContextStore
+from utils.llm.context.lifecycle import initContextStore
 from utils.llm.client._router import getProvider
 from utils.llm.client._request import requestWithRetry
 from utils.llm.config import getModel

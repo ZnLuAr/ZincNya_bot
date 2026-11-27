@@ -9,22 +9,13 @@ utils/llm/task.py
 """
 
 import asyncio
-import math
 import time
 import uuid
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
 
-from config import (
-    LLM_COMPACT_DEFAULT_CAPACITY_CHARS,
-    LLM_COMPACT_KEEP_TAIL_RATIO,
-    LLM_COMPACT_TRIGGER_RATIO,
-    LLM_MAX_CONTEXT_MESSAGES,
-    LLM_RESULT_HEAD_RATIO,
-)
+from config import LLM_COMPACT_DEFAULT_CAPACITY_CHARS, LLM_RESULT_HEAD_RATIO
 
 from utils.core.logger import logSystemEvent, LogLevel
-from utils.chatHistory import loadMessagesSince
 from utils.llm.capability import (
     makeCollectingMemoryCapability,
     makeCollectingMessageCapability,
@@ -32,24 +23,16 @@ from utils.llm.capability import (
 )
 from utils.llm.client import ModelInput, appendToUserContent, prepareModelInput, requestModelOutput
 from utils.llm.config import getContextInputCapacityChars
-from utils.llm.context.basis import registerTaskBasis
-from utils.llm.context.journal import (
-    ContextJournal,
-    buildHistoryBlock,
-    extractSentRowIDs,
-    getContextStore,
-    renderChatSyncBlock,
-    renderHistoryRecord,
-)
-from utils.llm.context.runtime import executionSlot, registerTask, unregisterTask
+from utils.llm.context.chatSync import extractSentRowIDs, makeChatSyncFetcher
+from utils.llm.context.compaction import makeCompactor
+from utils.llm.context.history import buildHistoryBlock
+from utils.llm.context.journal import ContextJournal
+from utils.llm.context.lifecycle import getContextStore
+from utils.llm.execution import executionSlot, registerTask, unregisterTask
 from utils.llm.models import CollectedOutput, TaskRequest
 from utils.llm.operation import (
     Capability,
-    CompactionResult,
-    Operation,
     OperationRecord,
-    OperationResult,
-    OperationStatus,
     TaskInfo,
     TaskOutcome,
     TaskStatus,
@@ -57,6 +40,7 @@ from utils.llm.operation import (
     runTask,
 )
 from utils.llm.review.approval import discardTaskTickets
+from utils.llm.review.basis import registerTaskBasis
 
 
 
@@ -76,27 +60,8 @@ class ForkStart:
 
 
 
-# 压缩摘要的 system 指令：产出不进操作解析，只作为后续调用的前情材料
-_COMPACT_SYSTEM_MESSAGES = [
-    "你是一个工作上下文压缩器。下面是同一个任务里已经执行过的操作记录前段，"
-    "把它压缩成一份摘要，供该任务后续的模型调用当作前情参考。",
-    "摘要必须保留：用户请求与约束、已执行的操作与关键结果、未完成的工作、"
-    "需要记住的注意事项；区分每个操作的执行状态（已完成 / 已送审 / 失败 / 结果不确定）。",
-    "直接输出摘要正文，不要开头客套，不要输出操作格式。",
-]
-
 # 请求记录（tasks.metadata）里保存的请求正文截断长度
 _REQUEST_SNIPPET_LEN = 2000
-
-
-def _userContentTextLength(userContent: str | list) -> int:
-    """估算 user 内容的文本长度；图片的 base64 载荷不计——压缩操作记录省不出图片的量。"""
-    if isinstance(userContent, str):
-        return len(userContent)
-    return sum(
-        len(item["text"]) for item in userContent
-        if isinstance(item, dict) and item.get("type") == "text"
-    )
 
 
 
@@ -125,137 +90,14 @@ def _buildTaskMetadata(request: TaskRequest, task: TaskInfo, fork: ForkStart | N
     return metadata
 
 
+def _inputCapacityChars() -> int:
+    """输入容量（字符），未配置时取保守默认；开头上限与压缩阈值同源取它。"""
+    return getContextInputCapacityChars() or LLM_COMPACT_DEFAULT_CAPACITY_CHARS
+
+
 def _resultHeadMaxChars() -> int:
-    """单条结果的开头上限：输入容量 × 比例；与压缩器同源取容量，容量放宽时一起放宽。"""
-    capacity = getContextInputCapacityChars() or LLM_COMPACT_DEFAULT_CAPACITY_CHARS
-    return int(capacity * LLM_RESULT_HEAD_RATIO)
-
-
-def _makeCompactor(store, contextID: str, taskID: str, modelInput: ModelInput):
-    """
-    构造任务的工作上下文压缩器。
-
-    阈值以字符估算（无 token 用量）：system 消息 + 操作说明 + user 文本 +
-    操作记录渲染合计达到容量的一定比例即压缩（图片载荷不占文本容量，不计）。
-    压缩后模型输入里的操作记录换成「摘要 + 保留尾部」，持久层同步删前段、
-    插摘要行；一个任务只尝试压缩一次——摘要没产出（无前段可压 / 调用失败 /
-    空返回）之后不再尝试，输入仍超交由供应商报错。
-    """
-    capacity = getContextInputCapacityChars() or LLM_COMPACT_DEFAULT_CAPACITY_CHARS
-    threshold = capacity * LLM_COMPACT_TRIGGER_RATIO
-    baseLen = (
-        sum(len(message) for message in modelInput.systemMessages)
-        + _userContentTextLength(modelInput.userContent)
-    )
-    exhausted = False
-
-    def shouldCompact(instructionsText: str, appendixText: str) -> bool:
-        if exhausted:
-            return False
-        return baseLen + len(instructionsText) + len(appendixText) >= threshold
-
-    async def compact(
-        operation: Operation, records: tuple[OperationRecord, ...],
-    ) -> "CompactionResult":
-        nonlocal exhausted
-        exhausted = True
-
-        def keepCount(total: int) -> int:
-            return max(1, math.ceil(total * LLM_COMPACT_KEEP_TAIL_RATIO))
-
-        keepRender = keepCount(len(records))
-        if keepRender >= len(records):
-            return CompactionResult(summary=None, kept=records)
-
-        # 持久层按同一比例圈定保留尾部；前段渲染成摘要材料（历史渲染器，含跨任务行）
-        rows = await store.readRecords(contextID)
-        splitRows = len(rows) - keepCount(len(rows))
-        if splitRows <= 0:
-            return CompactionResult(summary=None, kept=records)
-        material = "\n".join(renderHistoryRecord(row) for row in rows[:splitRows])
-
-        summaryInput = ModelInput(
-            systemMessages=_COMPACT_SYSTEM_MESSAGES,
-            userContent=material,
-            model=modelInput.model,
-            maxTokens=modelInput.maxTokens,
-            temperature=modelInput.temperature,
-        )
-        try:
-            summaryText = (await requestModelOutput(summaryInput, instructions=[])).strip()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            await logSystemEvent(
-                "LLM 工作上下文压缩摘要失败",
-                f"task={taskID}, context={contextID}, {type(e).__name__}", LogLevel.WARNING, exception=e,
-            )
-            return CompactionResult(summary=None, kept=records)
-        if not summaryText:
-            await logSystemEvent(
-                "LLM 工作上下文压缩摘要为空", f"task={taskID}, context={contextID}", LogLevel.WARNING,
-            )
-            return CompactionResult(summary=None, kept=records)
-
-        # 持久化失败（存储故障）向循环传播，按任务失败处理；成功即落一条
-        # 真实操作行（operation 携带循环占好的序号），返回记录与普通操作同构
-        await store.compactContext(
-            contextID, taskID, operation.index, rows[splitRows]["position"], summaryText,
-        )
-        return CompactionResult(
-            summary=OperationRecord(
-                operation=operation,
-                result=OperationResult(status=OperationStatus.DONE, modelText=summaryText),
-                taskID=taskID,
-            ),
-            kept=tuple(records[len(records) - keepRender:]),
-        )
-
-    return SimpleNamespace(shouldCompact=shouldCompact, compact=compact)
-
-
-def _makeChatSyncFetcher(store, contextID: str, task, request, initialSentRowIDs, liveRecords):
-    """
-    构造聊天补入函数：
-    每次调用时，读取上次接入位置之后的聊天消息，再渲染成低信任块。
-
-    独立上下文不接补入（没有跨任务的聊天位置语义）。触发消息按 Telegram
-    消息 ID 排除（已在当前请求块里），已呈现的发言按记录 ID 排除——初始
-    排除集含前序与分叉继承的记录，liveRecords 是任务循环正在追加的同一个
-    列表，运行中新发的言实时并入。位置先推进再返回：推进失败丢弃本块，
-    下轮从原位置重读——宁可晚一轮补入，不冒同批消息重复呈现的险。任何
-    失败降级为空块，不阻断模型调用。
-    """
-
-    async def fetchChatSyncBlock() -> str:
-        if not request.includeContext:
-            return ""
-        try:
-            afterID = await store.readChatSyncID(contextID)
-            liveRowIDs = {
-                record.result.chatRowID for record in liveRecords
-                if record.result.chatRowID is not None
-            }
-            messages, omitted, covered = await loadMessagesSince(
-                task.chatID, afterID, LLM_MAX_CONTEXT_MESSAGES,
-                excludeTelegramIDs=(
-                    (request.triggerMessageID,) if request.triggerMessageID else ()
-                ),
-                excludeRowIDs=[*initialSentRowIDs, *liveRowIDs],
-            )
-            if covered > afterID and not await store.advanceChatSync(contextID, covered):
-                return ""
-            if not messages:
-                return ""
-            return renderChatSyncBlock(messages, omitted)
-        except Exception as e:
-            await logSystemEvent(
-                "LLM 原聊天补入失败", f"task={task.taskID}, context={contextID}",
-                LogLevel.WARNING, exception=e,
-            )
-            return ""
-
-    return fetchChatSyncBlock
+    """单条结果的开头上限：输入容量 × 比例；容量放宽时与压缩阈值一起放宽。"""
+    return int(_inputCapacityChars() * LLM_RESULT_HEAD_RATIO)
 
 
 
@@ -427,8 +269,11 @@ async def runRequest(
                     error=e,
                 )
             else:
-                compactor = _makeCompactor(store, contextID, task.taskID, modelInput)
-                fetchChatSyncBlock = _makeChatSyncFetcher(
+                compactor = makeCompactor(
+                    store, contextID, task.taskID, modelInput,
+                    capacity=_inputCapacityChars(), requestModel=requestModelOutput,
+                )
+                fetchChatSyncBlock = makeChatSyncFetcher(
                     store, contextID, task, request, initialSentRowIDs, liveRecords,
                 )
 

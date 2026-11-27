@@ -250,7 +250,7 @@ flowchart TD
 | memory 审核项 | **触发该记忆操作的用户消息**（不是 LLM 回复） |
 | `renderReviewCard(originalMsg, reply, ...)` 的参数 | 上面 reply 项的 originalMsg；有 `displayBlocks` 时只当退化兜底用 |
 
-`reviewRetry`（`utils/llm/review/actions.py`）从审核项读取 `request` 与 `forkOf`，经任务登记（`utils/llm/context/basis.py`，按 taskID 登记产生目标操作那次的模型输入，和与任务循环共用的操作记录列表）以目标操作为分叉点创建新任务：`forkContext` 复制父上下文到分叉点为止，模型输入直接复用并把重试意图块接在 user 内容尾部，新任务跑真实能力到结束。`originalMsg` 仅用于审核展示和日志；它包含的人名前缀、图片标注不作为模型输入。缺 `forkOf`、登记过期或目标记录已被压缩清理时，重试明确报错（用户可纠正），原审核项保持可批准/可取消。
+`reviewRetry`（`utils/llm/review/actions.py`）从审核项读取 `request` 与 `forkOf`，经任务登记（`utils/llm/review/basis.py`，按 taskID 登记产生目标操作那次的模型输入，和与任务循环共用的操作记录列表）以目标操作为分叉点创建新任务：`forkContext` 复制父上下文到分叉点为止，模型输入直接复用并把重试意图块接在 user 内容尾部，新任务跑真实能力到结束。`originalMsg` 仅用于审核展示和日志；它包含的人名前缀、图片标注不作为模型输入。缺 `forkOf`、登记过期或目标记录已被压缩清理时，重试明确报错（用户可纠正），原审核项保持可批准/可取消。
 
 ---
 
@@ -324,15 +324,15 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 
 首次初始化时，`running` 任务转为 `interrupted`，`executing` 操作转为 `uncertain`，`submitted` 操作转为 `expired`，已完成结果保持原状。恢复处理更新记录状态，不会重新执行工具或恢复旧审核卡。
 
-`includeContext=True` 的请求使用聊天的共享上下文（原子获取或创建），其余请求各自新建独立上下文。同一上下文的任务经 `utils/llm/context/runtime.py` 的执行权串行：一次只跑一个任务，后来的在锁上排队。任务开始运行时登记到运行任务表（持有 `stopEvent`），ops 通过控制台或 Telegram 的 `llm tasks` 查看、`llm stop <taskID>` 按唯一前缀停止。停止只置位信号，不打断进行中的模型请求与操作；同时作废同上下文已排队未开始的请求（generation 递增，它们返回 `STOPPED` 且不留任务记录）。排队作废的请求没有调用过模型，不计入速率限制。
+`includeContext=True` 的请求使用聊天的共享上下文（原子获取或创建），其余请求各自新建独立上下文。同一上下文的任务经 `utils/llm/execution.py` 的执行权串行：一次只跑一个任务，后来的在锁上排队。任务开始运行时登记到运行任务表（持有 `stopEvent`），ops 通过控制台或 Telegram 的 `llm tasks` 查看、`llm stop <taskID>` 按唯一前缀停止。停止只置位信号，不打断进行中的模型请求与操作；同时作废同上下文已排队未开始的请求（generation 递增，它们返回 `STOPPED` 且不留任务记录）。排队作废的请求没有调用过模型，不计入速率限制。
 
 持久化的内容（含解密后的记录与压缩摘要）由控制台 `llm context` 查看：无参数按活跃时间列出上下文（每页 20 条，`--page <n>` 翻页，`*` 标聊天当前指向，预览行取该上下文最后一条记录——message 展示正文、压缩记录展示摘要、tool 展示函数名），`llm context show <contextID 前缀或 chatID>` 展示单个上下文的元信息、任务列表与逐条操作记录，`llm context delete <id|chatID>` 删除单个上下文（含任务与记录，有运行中任务时拒绝）。
 
-闲置清理是后台任务（`utils.llm.context.journal:cleanupStaleContexts`，每日扫描）：上下文连续 `LLM_CONTEXT_IDLE_DELETE_DAYS`（21 天）无活动后删除，期限比对与删除在同一事务内，运行中任务不被清理；聊天的当前指向随级联清除，该聊天下一条接入消息会建立新上下文。按聊天整体清理的路径（`deleteContextsByChat`）已就绪，等待清空聊天记录的入口接入后联动。
+闲置清理是后台任务（`utils.llm.context.lifecycle:cleanupStaleContexts`，每日扫描）：上下文连续 `LLM_CONTEXT_IDLE_DELETE_DAYS`（21 天）无活动后删除，期限比对与删除在同一事务内，运行中任务不被清理；聊天的当前指向随级联清除，该聊天下一条接入消息会建立新上下文。按聊天整体清理的路径（`deleteContextsByChat`）已就绪，等待清空聊天记录的入口接入后联动。
 
 获得执行权后，前序任务的持久化操作记录会渲染成 `<WORK_CONTEXT_HISTORY>` 扩展块注入模型输入（`ContextTier.LOW_TRUST`，容量上限 `LLM_CONTEXT_HISTORY_MAX_CHARS`，超限丢最旧）。块内格式与任务内 `<OPERATION_LOG>` 一致，内容经分隔符中和；记忆操作落盘时只剩定位字段，正文不会经此回流。历史读取失败不阻断任务：记 WARNING 后按无历史继续。
 
-**审核分叉重试**：回复审核项携带 `forkOf`（分叉定位），重试以目标操作为分叉点创建新任务——`forkContext` 在复制事务内按操作身份（来源任务 + 序号）解析分叉点，复制父上下文到该处为止（解析与复制同事务，无压缩重排竞态窗口），模型输入直接复用并附重试意图块。任务登记（模型输入与操作记录）驻内存（`utils/llm/context/basis.py`），TTL 与审核条目对齐、超 32 条淘汰最旧，过期或被淘汰的卡片失去重试能力但不影响批准/取消/编辑。console/chatScreen 审核面的重试固定回 console 队列，不随运行期 `autoMode` 漂移。
+**审核分叉重试**：回复审核项携带 `forkOf`（分叉定位），重试以目标操作为分叉点创建新任务——`forkContext` 在复制事务内按操作身份（来源任务 + 序号）解析分叉点，复制父上下文到该处为止（解析与复制同事务，无压缩重排竞态窗口），模型输入直接复用并附重试意图块。任务登记（模型输入与操作记录）驻内存（`utils/llm/review/basis.py`），TTL 与审核条目对齐、超 32 条淘汰最旧，过期或被淘汰的卡片失去重试能力但不影响批准/取消/编辑。console/chatScreen 审核面的重试固定回 console 队列，不随运行期 `autoMode` 漂移。
 
 **工作上下文压缩（compact）**：每次调用模型前，输入字符量（system 消息 + 操作说明 + user 文本 + 操作记录渲染；图片的 base64 载荷不占文本容量，不计入）达到容量阈值（`contextInputCapacityChars`，未配置时 `LLM_COMPACT_DEFAULT_CAPACITY_CHARS=60000`；触发比 `LLM_COMPACT_TRIGGER_RATIO=0.8`）时，把操作记录前段交给一次摘要调用压成 `[前情摘要]`，尾部按 `LLM_COMPACT_KEEP_TAIL_RATIO=0.25` 保留原文。压缩是一条真实操作记录（`name="compact"`，摘要正文即操作结果），渲染与分叉语义和普通操作一致：计入任务记录与「操作 N 个」计数（状态卡与任务日志可见），序号由循环提前分配给压缩、新操作从它之后接续；持久层同事务删前段、插压缩行并把保留行重排连续。旧库已有的旧版摘要行读取时兼容渲染，无需迁移。摘要调用计入 16 次调用上限，只剩一次额度时不发起；没有记录可压（首轮且无继承记录）时也不进入压缩，不占额度；摘要调用失败或空返回时记 WARNING 降级继续，本任务不再尝试（提前分配的序号不回收，后续操作序号跳一号）。已被压缩清理的操作不能再作为分叉点。
 

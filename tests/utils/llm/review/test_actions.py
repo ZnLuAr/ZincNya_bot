@@ -26,8 +26,6 @@ from config import LLM_REVIEW_FEEDBACK_MAX_LENGTH
 from utils.llm import task as taskModule
 from utils.llm.capability.reaction import REACTION_CAPABILITY_NAME
 from utils.llm.client import ModelInput
-from utils.llm.context import basis as basisModule
-from utils.llm.context.basis import registerTaskBasis
 from utils.llm.memory.action import MemoryAction, MemoryActionContext
 from utils.llm.memory.types import MemoryTurn
 from utils.llm.models import MessageInput, MessageOrigin, TaskRequest
@@ -49,6 +47,8 @@ from utils.llm.review.actions import (
     settleTriggerReaction,
     writeReviewReceipt,
 )
+from utils.llm.review import basis as basisModule
+from utils.llm.review.basis import registerTaskBasis
 
 
 

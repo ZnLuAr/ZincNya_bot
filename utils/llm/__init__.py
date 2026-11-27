@@ -14,8 +14,10 @@ LLM 集成模块：
     - vision: 图片提取（photo/document/reply）与下载编码
     - operation: 操作循环（整批解析校验、按序处理、结果回传、续跑或结束）
     - capability: LLM 自带的能力（发言、记忆操作），说明、校验与送出
+    - context: 工作上下文（加密存储、循环写适配、历史块与聊天补入、压缩、闲置清理）
+    - execution: 运行任务的登记、停止与同上下文串行
     - task: 任务入口，首次生成与审核重试共用
-    - review: 人工审核（审核项、Telegram 审核卡、控制台展示、审核动作）
+    - review: 人工审核（审核项、Telegram 审核卡、控制台展示、审核动作、工具审批、分叉重试的复现材料）
 """
 
 from .config import (

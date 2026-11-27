@@ -19,7 +19,7 @@ from utils.afc.contextBuilder import buildToolsDescription
 from utils.afc.executor import runTool, splitToolName, validateCall
 from utils.afc.registry import getEnabledToolsSchema
 from utils.afc.toolManager import isApprovalRequired
-from utils.llm.context.basis import takeTaskBasis
+from utils.llm.review.basis import takeTaskBasis
 from utils.llm.review.approval import (
     DECISION_APPROVED,
     DECISION_CANCELLED,

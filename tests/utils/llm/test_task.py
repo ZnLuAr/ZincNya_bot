@@ -24,6 +24,7 @@ from utils.core.logger import LogLevel
 from utils.llm import task as taskModule
 from utils.llm.capability.material import _PAGE_OVERHEAD_CHARS
 from utils.llm.client import ModelInput
+from utils.llm.context import compaction as compactionModule
 from utils.llm.memory.action import MemoryAction
 from utils.llm.memory.types import MemoryTurn
 from utils.llm.models import DisplayBlocks, MessageInput, MessageOrigin, TaskRequest
@@ -134,9 +135,12 @@ def modelEnv(monkeypatch, contextStore):
     monkeypatch.setattr(taskModule, "requestModelOutput", _requestModelOutput)
     monkeypatch.setattr(taskModule, "listCapabilities", lambda: [])
     monkeypatch.setattr(taskModule, "logSystemEvent", env.log)
-    # 聊天补入读取隔离为「无积压」：不碰真聊天库；补入行为由专门用例覆写此 mock
+    # 聊天补入读取隔离为「无积压」：不碰真聊天库；补入行为由专门用例覆写此 mock。
+    # 补入与压缩住在 context 包里，它们的日志一并接到 env.log
     env.syncFetch = AsyncMock(return_value=([], 0, 0))
-    monkeypatch.setattr(taskModule, "loadMessagesSince", env.syncFetch)
+    monkeypatch.setattr("utils.llm.context.chatSync.loadMessagesSince", env.syncFetch)
+    monkeypatch.setattr("utils.llm.context.chatSync.logSystemEvent", env.log)
+    monkeypatch.setattr("utils.llm.context.compaction.logSystemEvent", env.log)
     monkeypatch.setattr("utils.llm.operation.loop.logSystemEvent", AsyncMock())
     return env
 
@@ -625,8 +629,8 @@ async def test_runRequestSharedContextReusedForIncludeContext(modelEnv, contextS
     assert rows[0]["contextID"] == sharedFirst.contextID
 
     # 独立上下文不建执行门，只有共享上下文留下门条目
-    from utils.llm.context import runtime
-    assert set(runtime._contextGates) == {sharedFirst.contextID}
+    from utils.llm import execution
+    assert set(execution._contextGates) == {sharedFirst.contextID}
 
     # 每个任务开始时记一条 INFO，标明共享还是独立上下文
     starts = [logged.args[1] for logged in modelEnv.log.await_args_list if logged.args[0] == "LLM 任务开始"]
@@ -677,7 +681,7 @@ async def test_runRequestSerializesSharedContext(modelEnv, contextStore):
 
 async def test_runRequestStopInvalidatesQueuedRequest(modelEnv, contextStore):
     """停止运行中的任务时，同上下文排队未开始的请求作废：返回 STOPPED 且不留任务记录。"""
-    from utils.llm.context.runtime import listRunningTasks, stopTask
+    from utils.llm.execution import listRunningTasks, stopTask
 
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1022,48 +1026,7 @@ async def test_runRequestForkCarriesSourceIdentityAndInheritedPrefix(modelEnv, c
     assert "旧发言" in modelEnv.requests[0].appendix
 
 
-# --- 工作上下文压缩（compact） ---
-
-async def test_makeCompactorThresholdAndOneShot(contextStore, monkeypatch):
-    """阈值按 system + 指令 + 附录的字符合计判断；一次压缩机会用掉后不再触发"""
-    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: 1000)
-    contextID = await contextStore.createContext("100")
-    modelInput = ModelInput(
-        systemMessages=["a" * 100], userContent="b" * 100,
-        model="test-model", maxTokens=16, temperature=0,
-    )
-    compactor = taskModule._makeCompactor(contextStore, contextID, "t1", modelInput)
-
-    # baseLen=200，threshold=1000*0.8=800：合计 799 不触发，800 触发
-    assert compactor.shouldCompact("c" * 599, "") is False
-    assert compactor.shouldCompact("c" * 600, "") is True
-
-    # 没有可压的前段（继承记录为空）时摘要不产出，一次机会随之耗尽
-    result = await compactor.compact(Operation(index=1, name="compact", args={}), ())
-    assert result.summary is None
-    assert result.kept == ()
-    assert compactor.shouldCompact("c" * 600, "") is False
-
-
-async def test_makeCompactorIgnoresImagePayloads(contextStore, monkeypatch):
-    """带图输入只按文本估长：base64 载荷不占文本容量，不把任务推向压缩阈值"""
-    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: 1000)
-    contextID = await contextStore.createContext("100")
-    modelInput = ModelInput(
-        systemMessages=["a" * 100],
-        userContent=[
-            {"type": "image_base64", "data": "9" * 900, "mimeType": "image/jpeg"},
-            {"type": "text", "text": "b" * 100},
-        ],
-        model="test-model", maxTokens=16, temperature=0,
-    )
-    compactor = taskModule._makeCompactor(contextStore, contextID, "t1", modelInput)
-
-    # 图片 900 字符不计，baseLen=200 与纯文本输入相同；若误把 base64 计入
-    # （len(str(list))），同样的附录长度就会越过阈值提前触发压缩
-    assert compactor.shouldCompact("c" * 599, "") is False
-    assert compactor.shouldCompact("c" * 600, "") is True
-
+# --- 工作上下文压缩（compact）：压缩器本体见 context/test_compaction.py，这里测接入 ---
 
 async def _compactFork(contextStore) -> "ForkStart":
     """父上下文两条记录 + 继承两条记录的分叉布局；小容量下首轮生成调用前就会压缩。"""
@@ -1098,7 +1061,7 @@ async def test_runRequestCompactSummarizesInheritedRecords(modelEnv, contextStor
     assert outcome.status == TaskStatus.COMPLETED
     assert outcome.modelCalls == 2    # 摘要 1 次 + 生成 1 次
     summaryRequest, generateRequest = modelEnv.requests
-    assert summaryRequest.modelInput.systemMessages == taskModule._COMPACT_SYSTEM_MESSAGES
+    assert summaryRequest.modelInput.systemMessages == compactionModule._COMPACT_SYSTEM_MESSAGES
     assert summaryRequest.instructions == []
     assert "#1 probe" in summaryRequest.modelInput.userContent
     assert "[前情摘要]" in generateRequest.appendix

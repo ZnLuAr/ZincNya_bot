@@ -1,5 +1,5 @@
 """
-tests/utils/llm/context/test_runtime.py
+tests/utils/llm/test_execution.py
 
 运行任务登记与上下文执行权的单元测试：登记/注销/列表、按前缀停止、
 串行与排队作废（generation）。
@@ -9,8 +9,8 @@ import asyncio
 
 import pytest
 
-from utils.llm.context import runtime
-from utils.llm.context.runtime import (
+from utils.llm import execution
+from utils.llm.execution import (
     executionSlot,
     invalidateQueuedTasks,
     listRunningTasks,
@@ -64,7 +64,7 @@ class TestRegistry:
         info = listRunningTasks()[0]
         assert "\n" not in info["preview"]
         assert "  " not in info["preview"]
-        assert len(info["preview"]) <= runtime._RUNNING_PREVIEW_LEN
+        assert len(info["preview"]) <= execution._RUNNING_PREVIEW_LEN
 
 
 
@@ -116,8 +116,8 @@ class TestStopTask:
 
         stopTask("aaaaaaaa")
 
-        assert runtime._contextGates["ctx-shared"].generation == 1
-        assert "ctx-other" not in runtime._contextGates, "无关上下文不应被触碰"
+        assert execution._contextGates["ctx-shared"].generation == 1
+        assert "ctx-other" not in execution._contextGates, "无关上下文不应被触碰"
 
 
 
@@ -217,9 +217,9 @@ class TestExecutionSlot:
         """独立上下文（gated=False）直接放行，不留门条目。"""
         async with executionSlot("ctx-once", gated=False) as valid:
             assert valid is True
-        assert "ctx-once" not in runtime._contextGates
+        assert "ctx-once" not in execution._contextGates
 
     def test_invalidateUnknownContextDoesNotCreateGate(self):
         """作废未知上下文不应顺手创建门条目（非共享上下文没有排队者可作废）。"""
         invalidateQueuedTasks("ctx-unknown")
-        assert "ctx-unknown" not in runtime._contextGates
+        assert "ctx-unknown" not in execution._contextGates

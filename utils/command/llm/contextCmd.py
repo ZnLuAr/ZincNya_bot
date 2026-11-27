@@ -10,7 +10,8 @@ llmContext.db 且内容列加密，本命令把解密后的实际存储展示给
 import json
 import time
 
-from utils.llm.context.journal import getContextStore, RECORD_STATUS_LABELS, RECEIPT_OUTCOME_LABELS
+from utils.llm.context.history import RECORD_STATUS_LABELS, RECEIPT_OUTCOME_LABELS
+from utils.llm.context.lifecycle import getContextStore
 from utils.llm.context.store import ContextStorageError, StorageNotInitialized
 from utils.llm.operation.types import COMPACT_OPERATION_NAME
 

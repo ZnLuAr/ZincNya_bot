@@ -28,7 +28,7 @@ from config import Permission, TG_MESSAGE_MAX_LEN
 
 from utils.core.errorDecorators import handleTelegramErrors
 from utils.llm.config import getAutoMode
-from utils.llm.context.basis import takeTaskBasis
+from utils.llm.review.basis import takeTaskBasis
 from utils.llm.memory.action import MemoryAction, MemoryActionContext, executeAction
 from utils.llm.review.actions import (
     refreshMemoryReviewItem,

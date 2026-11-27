@@ -25,8 +25,8 @@ from config import LLM_REVIEW_FEEDBACK_MAX_LENGTH
 from utils.core.logger import logAction, logSystemEvent, LogLevel, LogChildType
 from utils.llm.capability import makeDeliveryCapabilities
 from utils.llm.capability.reaction import REACTION_CAPABILITY_NAME, toAllowedEmoji
-from utils.llm.context.basis import takeTaskBasis
-from utils.llm.context.journal import getContextStore
+from utils.llm.review.basis import takeTaskBasis
+from utils.llm.context.lifecycle import getContextStore
 from utils.llm.memory.action import (
     MemoryAction,
     MemoryActionContext,

@@ -5,7 +5,7 @@ utils/llm/statusCards.py
 结束后改写为终态。
 
 首次生成（handlers/llm.py）与审核分叉重试（utils/llm/review/actions.py 经回调）
-共用。只负责卡片的文字与投递，停止信号在 utils/llm/context/runtime.py 的任务
+共用。只负责卡片的文字与投递，停止信号在 utils/llm/execution.py 的任务
 登记表里，按钮回调本身在 handlers/llm.py。
 """
 

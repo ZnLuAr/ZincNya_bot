@@ -35,7 +35,7 @@ from utils.llm.state import (
     popPendingMessages,
     setPendingTask,
 )
-from utils.llm.context.runtime import stopTask
+from utils.llm.execution import stopTask
 from utils.llm.capability import makeDeliveryCapabilities
 from utils.llm.client import isRetryableError
 from utils.llm.config import getAutoMode, getLLMEnabled
