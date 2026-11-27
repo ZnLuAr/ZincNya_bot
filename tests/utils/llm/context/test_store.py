@@ -291,6 +291,146 @@ async def test_HasOperationReportsExistence(storeEnv):
     assert await store.hasOperation(contextID, str(uuid4()), 1) is False
 
 
+async def _finishWithMaterial(store, contextID, taskID, index, text):
+    """写入并完成一条带材料的结果：开头作预览，全文作材料。"""
+    await store.beginOperation(contextID, taskID, index, "tool", {})
+    await store.finishOperation(contextID, taskID, index, "done", {
+        "modelText": text[:10], "display": "", "material": text, "materialChars": len(text),
+    })
+
+
+async def test_MaterialRoundTripsEncryptedAndReadableByIdentity(storeEnv):
+    """材料随结果落盘为密文；readMaterial 按任务与序号取回全文与长度"""
+    store, db, path = storeEnv
+    contextID, taskID = await newTask(store)
+    material = "材料私密正文" * 50
+    await _finishWithMaterial(store, contextID, taskID, 1, material)
+
+    record = (await store.readRecords(contextID))[0]
+    assert record["content"]["result"]["material"] == material
+    assert await store.readMaterial(contextID, taskID, 1) == {"material": material, "materialChars": len(material)}
+    raw = (await queryRows(db, "SELECT content FROM records"))[0]["content"]
+    assert isinstance(raw, bytes)
+    for source in path.parent.glob("contexts.db*"):
+        assert "材料私密正文".encode() not in source.read_bytes()
+
+
+async def test_ReadMaterialDistinguishesMissingShortAndMaterialRows(storeEnv):
+    """行不存在返回 None；没有材料的行返回空字典；材料相关的键原样带出"""
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store)
+    await store.beginOperation(contextID, taskID, 1, "short", {})
+    await store.finishOperation(contextID, taskID, 1, "done", {"modelText": "ok", "display": ""})
+    await _finishWithMaterial(store, contextID, taskID, 2, "x" * 20)
+    await store.beginOperation(contextID, taskID, 3, "executing", {})
+
+    assert await store.readMaterial(contextID, taskID, 1) == {}
+    assert (await store.readMaterial(contextID, taskID, 2))["material"] == "x" * 20
+    assert await store.readMaterial(contextID, taskID, 3) == {}, "还没写入结果的行没有材料"
+    assert await store.readMaterial(contextID, taskID, 4) is None
+    assert await store.readMaterial(contextID, str(uuid4()), 2) is None, "别的任务的同序号不算命中"
+
+
+async def test_MaterialCapReleasesOldestFirstAndKeepsFresh(storeEnv, monkeypatch):
+    """总量超上限：从最早的材料释放并留下原字数；刚写入的行不释放；已释放的不再计"""
+    store, _, _ = storeEnv
+    monkeypatch.setattr(storeModule, "LLM_MATERIAL_MAX_TOTAL_CHARS", 250)
+    contextID, taskID = await newTask(store)
+    await _finishWithMaterial(store, contextID, taskID, 1, "甲" * 100)
+    await _finishWithMaterial(store, contextID, taskID, 2, "乙" * 100)
+    # 第三条写入后总量 300 > 250：最早的一条被释放，剩两条共 200
+    await _finishWithMaterial(store, contextID, taskID, 3, "丙" * 100)
+
+    released = {"materialChars": 100, "materialReleased": 100}
+    assert await store.readMaterial(contextID, taskID, 1) == released
+    assert (await store.readMaterial(contextID, taskID, 2))["material"] == "乙" * 100
+    assert (await store.readMaterial(contextID, taskID, 3))["material"] == "丙" * 100
+    # 释放只动材料：预览仍可读，行里留下释放标记
+    oldest = (await store.readRecords(contextID))[0]
+    assert oldest["content"]["result"] == {
+        "modelText": "甲" * 10, "display": "", "materialChars": 100, "materialReleased": 100,
+    }
+    # 第四条写入：总量 300 > 250，再释放最早的乙；甲已释放，不会被重复计
+    await _finishWithMaterial(store, contextID, taskID, 4, "丁" * 100)
+    assert await store.readMaterial(contextID, taskID, 1) == released
+    assert await store.readMaterial(contextID, taskID, 2) == released
+    assert (await store.readMaterial(contextID, taskID, 3))["material"] == "丙" * 100
+    assert (await store.readMaterial(contextID, taskID, 4))["material"] == "丁" * 100
+
+
+async def test_SingleOversizedMaterialIsNotReleasedOnItsOwnWrite(storeEnv, monkeypatch):
+    """单条材料自身超上限：写入时不动它，下一条材料进来时它作为最早的被释放"""
+    store, _, _ = storeEnv
+    monkeypatch.setattr(storeModule, "LLM_MATERIAL_MAX_TOTAL_CHARS", 100)
+    contextID, taskID = await newTask(store)
+    await _finishWithMaterial(store, contextID, taskID, 1, "戊" * 300)
+    assert (await store.readMaterial(contextID, taskID, 1))["material"] == "戊" * 300
+
+    await _finishWithMaterial(store, contextID, taskID, 2, "己" * 80)
+
+    assert (await store.readMaterial(contextID, taskID, 1))["materialReleased"] == 300
+    assert (await store.readMaterial(contextID, taskID, 2))["material"] == "己" * 80
+
+
+async def test_MaterialCapAtExactLimitReleasesNothing(storeEnv, monkeypatch):
+    """总量恰好等于上限不算超出：一条都不释放"""
+    store, _, _ = storeEnv
+    monkeypatch.setattr(storeModule, "LLM_MATERIAL_MAX_TOTAL_CHARS", 200)
+    contextID, taskID = await newTask(store)
+    await _finishWithMaterial(store, contextID, taskID, 1, "甲" * 100)
+    await _finishWithMaterial(store, contextID, taskID, 2, "乙" * 100)
+
+    assert (await store.readMaterial(contextID, taskID, 1))["material"] == "甲" * 100
+    assert (await store.readMaterial(contextID, taskID, 2))["material"] == "乙" * 100
+
+
+async def test_MaterialCapReleasesSeveralOldestInOneWrite(storeEnv, monkeypatch):
+    """一次写入超出的量不止一条：从最早连续释放，直到总量回到上限内"""
+    store, _, _ = storeEnv
+    monkeypatch.setattr(storeModule, "LLM_MATERIAL_MAX_TOTAL_CHARS", 100)
+    contextID, taskID = await newTask(store)
+    await _finishWithMaterial(store, contextID, taskID, 1, "甲" * 10)
+    await _finishWithMaterial(store, contextID, taskID, 2, "乙" * 90)
+    # 第三条 50 字进来后总量 150 > 100：先释放甲（剩 140，仍超）再释放乙（剩 50）
+    await _finishWithMaterial(store, contextID, taskID, 3, "丙" * 50)
+
+    released = {"materialChars": 90, "materialReleased": 90}
+    assert (await store.readMaterial(contextID, taskID, 1))["materialReleased"] == 10
+    assert await store.readMaterial(contextID, taskID, 2) == released
+    assert (await store.readMaterial(contextID, taskID, 3))["material"] == "丙" * 50
+
+
+async def test_MaterialCapSkipsRowThatCannotBeDecoded(storeEnv, monkeypatch):
+    """解不开的旧行跳过：不计数、不释放，也不拖垮这次写入（同 latestPreviews 的兜底）"""
+    store, db, _ = storeEnv
+    monkeypatch.setattr(storeModule, "LLM_MATERIAL_MAX_TOTAL_CHARS", 100)
+    contextID, taskID = await newTask(store)
+    await _finishWithMaterial(store, contextID, taskID, 1, "甲" * 10)
+    await db.run(lambda conn: conn.execute(
+        "UPDATE records SET content=? WHERE contextID=? AND position=1",
+        (b"not-a-fernet-blob", contextID),
+    ))
+
+    await _finishWithMaterial(store, contextID, taskID, 2, "乙" * 90)
+
+    assert (await store.readMaterial(contextID, taskID, 2))["material"] == "乙" * 90
+
+
+async def test_MaterialFollowsCompactAndForkLifecycle(storeEnv):
+    """压缩删掉的前段行材料随之消失；分叉复制的行里材料可按原任务身份读取"""
+    store, _, _ = storeEnv
+    contextID, taskID = await newTask(store, shared=True)
+    await _finishWithMaterial(store, contextID, taskID, 1, "一" * 30)
+    await _finishWithMaterial(store, contextID, taskID, 2, "二" * 30)
+    forkID = await store.forkContext(contextID, taskID, 2)
+    assert (await store.readMaterial(forkID, taskID, 1))["material"] == "一" * 30
+
+    await store.compactContext(contextID, taskID, 3, 2, "摘要")
+
+    assert await store.readMaterial(contextID, taskID, 1) is None
+    assert (await store.readMaterial(contextID, taskID, 2))["material"] == "二" * 30
+
+
 async def test_DeleteRunningTaskIsRejectedWithoutPausing(storeEnv):
     store, _, _ = storeEnv
     contextID, taskID = await newTask(store)

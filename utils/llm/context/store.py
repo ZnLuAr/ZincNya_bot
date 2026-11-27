@@ -5,6 +5,8 @@ import json
 import time
 from uuid import uuid4
 
+from config import LLM_MATERIAL_MAX_TOTAL_CHARS
+
 from utils.core.crypto import encryptText, decryptText
 from utils.core.database import Database
 from utils.core.logger import logSystemEvent, LogLevel
@@ -145,6 +147,47 @@ class ContextStore:
 
     def _touch(self, conn, contextID):
         conn.execute("UPDATE contexts SET lastActivity=? WHERE contextID=?", (time.time(), contextID))
+
+
+    def _enforceMaterialCap(self, conn, contextID, taskID, operationIndex):
+        """
+        上下文里保存的材料总量超过上限时，从最早的材料开始释放。
+
+        释放即删掉 result.material、留下 materialReleased（原字数）——读取时能明确
+        告知原文已释放而不是查无此物。刚写入的行不释放：它正是这次要留下的内容；
+        单条材料自身就超上限时总量会暂时超出，下一条材料写入时它成为最早的被释放。
+        """
+        holders = []
+        total = 0
+        rows = conn.execute(
+            "SELECT position, taskID, operationIndex, content FROM records WHERE contextID=? ORDER BY position",
+            (contextID,),
+        ).fetchall()
+        for row in rows:
+            # 与 latestPreviews 同款兜底：解不开的旧行跳过——它释放不了，也不该拖垮这次写入
+            # （代价是它占的材料不计入总量）
+            try:
+                content = self._decode(row["content"])
+            except Exception:
+                continue
+            result = content.get("result")
+            if isinstance(result, dict) and result.get("material"):
+                holders.append((row, content))
+                total += len(result["material"])
+        for row, content in holders:
+            if total <= LLM_MATERIAL_MAX_TOTAL_CHARS:
+                break
+            if row["taskID"] == taskID and row["operationIndex"] == operationIndex:
+                continue
+            result = content["result"]
+            released = len(result["material"])
+            del result["material"]
+            result["materialReleased"] = result.get("materialChars") or released
+            conn.execute(
+                "UPDATE records SET content=? WHERE contextID=? AND position=?",
+                (self._encode(content), contextID, row["position"]),
+            )
+            total -= released
 
 
 
@@ -329,6 +372,9 @@ class ContextStore:
                 (status, self._encode(savedContent), contextID, taskID, operationIndex),
             )
             self._touch(conn, contextID)
+            # 材料总量上限与结果写入同一事务：保存成功即已按上限腾过位置
+            if content.get("material"):
+                self._enforceMaterialCap(conn, contextID, taskID, operationIndex)
 
         await self._run(lambda: self._db.run(finish), write=True, allowPaused=True)
 
@@ -469,6 +515,30 @@ class ContextStore:
             ).fetchone() is not None
 
         return await self._run(lambda: self._db.run(find))
+
+
+    async def readMaterial(self, contextID, taskID, operationIndex) -> dict | None:
+        """
+        取一条操作记录保存的材料状态，按 (taskID, operationIndex) 定位。
+
+        行不存在返回 None；存在则只带材料相关的键：material（全文）、
+        materialReleased（已释放时的原字数）、materialChars（全文长度，旧结果没有）。
+        """
+        def read(conn):
+            conn.execute("BEGIN")
+            self._context(conn, contextID)
+            row = conn.execute(
+                "SELECT content FROM records WHERE contextID=? AND taskID=? AND operationIndex=?",
+                (contextID, taskID, operationIndex),
+            ).fetchone()
+            if row is None:
+                return None
+            result = self._decode(row["content"]).get("result")
+            if not isinstance(result, dict):
+                return {}
+            return {key: result[key] for key in ("material", "materialReleased", "materialChars") if key in result}
+
+        return await self._run(lambda: self._db.run(read))
 
 
     async def forkContext(self, contextID, sourceTaskID, sourceOperationIndex) -> str:

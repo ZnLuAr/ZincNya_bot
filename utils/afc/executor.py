@@ -39,7 +39,9 @@ _JSON_TYPE_CHECKS = {
     "object": lambda value: isinstance(value, dict),
 }
 
-_TRUNCATED_NOTE = "\n……（工具返回内容过长，已截断）"
+# 接收上限之内的部分照常交回操作循环；超出部分没有取得，说明放在结果开头——循环只把
+# 开头交给模型，追加在末尾的说明会落进保存的材料里，模型要读到最后一页才看得到
+_TRUNCATED_NOTE_TEMPLATE = "（工具返回内容过长：原文共 {total} 字，只接收前 {kept} 字，其余部分未取得）\n"
 
 
 
@@ -150,7 +152,13 @@ async def runTool(name: str, parameters: dict | None) -> OperationResult:
         return _failed(f"工具 {label} 的返回值不是文字")
 
     if len(result) > AFC_TOOL_RESULT_MAX_CHARS:
-        result = result[:AFC_TOOL_RESULT_MAX_CHARS] + _TRUNCATED_NOTE
+        await logSystemEvent(
+            "AFC 返回内容超接收上限", f"{label}：原文 {len(result)} 字，只接收前 {AFC_TOOL_RESULT_MAX_CHARS} 字",
+            LogLevel.WARNING,
+        )
+        result = _TRUNCATED_NOTE_TEMPLATE.format(
+            total=len(result), kept=AFC_TOOL_RESULT_MAX_CHARS,
+        ) + result[:AFC_TOOL_RESULT_MAX_CHARS]
 
     await logSystemEvent("AFC 执行成功", label)
     return OperationResult(status=OperationStatus.DONE, modelText=result)

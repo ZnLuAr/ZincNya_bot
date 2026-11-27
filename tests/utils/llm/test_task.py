@@ -18,10 +18,11 @@ from uuid import UUID
 
 import pytest
 
-from config import LLM_TASK_MAX_MODEL_CALLS
+from config import LLM_COMPACT_DEFAULT_CAPACITY_CHARS, LLM_RESULT_HEAD_RATIO, LLM_TASK_MAX_MODEL_CALLS
 
 from utils.core.logger import LogLevel
 from utils.llm import task as taskModule
+from utils.llm.capability.material import _PAGE_OVERHEAD_CHARS
 from utils.llm.client import ModelInput
 from utils.llm.memory.action import MemoryAction
 from utils.llm.memory.types import MemoryTurn
@@ -35,6 +36,14 @@ from utils.llm.operation import (
     TaskStatus,
 )
 from utils.llm.task import ForkStart, collectOutput, runRequest
+
+
+
+
+# 默认容量折算的开头上限；长结果用例的数值由它推导，比例或默认容量调整时不改用例
+_DEFAULT_HEAD_MAX = int(LLM_COMPACT_DEFAULT_CAPACITY_CHARS * LLM_RESULT_HEAD_RATIO)
+
+
 
 
 def _request(includeContext=False, *, chatID="100", memoryTurn=True, images=True):
@@ -350,6 +359,115 @@ async def test_run_task_appends_registered_capabilities(modelEnv, monkeypatch):
     assert [operation.name for operation, _ in handled] == ["external", "caller"]
     instructionText = "\n".join(modelEnv.requests[0].instructions)
     assert instructionText.index("【caller】测试能力") < instructionText.index("【external】测试能力")
+
+
+def _longTextCapability(name: str, text: str) -> Capability:
+    """任何参数都合法、交回固定长文字的能力（模拟返回超长结果的工具）。"""
+    async def _validate(args, task):
+        return None
+
+    async def _handle(operation, task):
+        return OperationResult(status=OperationStatus.DONE, modelText=text)
+
+    return Capability(name=name, describe=lambda task: f"【{name}】长结果能力", validate=_validate, handle=_handle)
+
+
+@pytest.mark.parametrize("capacity, effectiveCapacity", [
+    (0, LLM_COMPACT_DEFAULT_CAPACITY_CHARS), (40000, 40000), (3000, 3000),
+])
+def test_resultHeadMaxCharsDerivesFromCapacity(monkeypatch, capacity, effectiveCapacity):
+    """开头上限 = 输入容量 × 比例；未配置容量（0）时按默认容量算，容量放宽时跟着放宽"""
+    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: capacity)
+
+    assert taskModule._resultHeadMaxChars() == int(effectiveCapacity * LLM_RESULT_HEAD_RATIO)
+
+
+async def test_runTaskOffersReadCapabilityWithPageLimitFromCapacity(modelEnv, monkeypatch):
+    """read 能力总是提供给模型，页长按容量推出；读取不存在的序号得到明确失败并交还模型"""
+    monkeypatch.setattr(taskModule, "getContextInputCapacityChars", lambda: 40000)
+    pageLimit = int(40000 * LLM_RESULT_HEAD_RATIO) - _PAGE_OVERHEAD_CHARS
+    modelEnv.outputs = [_batch({"op": "read", "operation": 1}), _batch()]
+
+    outcome = await runRequest(_request(), capabilities=[])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    instructionText = "\n".join(modelEnv.requests[0].instructions)
+    assert "【read】" in instructionText
+    assert f"默认及最大 {pageLimit}" in instructionText
+    [record] = outcome.records
+    assert record.operation.name == "read"
+    assert record.result.status == OperationStatus.FAILED
+    assert "还不存在" in record.result.modelText
+    assert "还不存在" in modelEnv.requests[1].appendix
+
+
+async def test_runRequestSplitsLongResultAndKeepsMaterialInStore(modelEnv, contextStore):
+    """端到端：超过开头上限的结果只把开头交给模型，全文进存储（密文落盘由 test_store 覆盖），内存记录剥离全文"""
+    text = "材" * (_DEFAULT_HEAD_MAX + 5000)
+    modelEnv.outputs = [_batch({"op": "long"})]
+
+    outcome = await runRequest(_request(), capabilities=[_longTextCapability("long", text)])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    [record] = outcome.records
+    assert record.result.modelText == "材" * _DEFAULT_HEAD_MAX
+    assert record.result.material == ""
+    assert record.result.materialChars == len(text)
+    assert await contextStore.readMaterial(outcome.contextID, outcome.taskID, 1) == {
+        "material": text, "materialChars": len(text),
+    }
+
+
+async def test_runRequestLongResultIsReadableThroughReadOperation(modelEnv):
+    """流程：长结果 → 记录附读取提示 → 模型按提示 read → 读回原文切片，任务正常结束"""
+    headMax = _DEFAULT_HEAD_MAX
+    text = "".join(str(i % 10) for i in range(headMax + 5000))
+    # read 所在批次带结束信号：读成功即任务完成，第三轮不会发生
+    modelEnv.outputs = [
+        _batch({"op": "long"}, end=False), _batch({"op": "read", "operation": 1, "offset": headMax}),
+    ]
+
+    outcome = await runRequest(_request(), capabilities=[_longTextCapability("long", text)])
+
+    assert outcome.status == TaskStatus.COMPLETED
+    assert outcome.modelCalls == 2
+    hint = json.dumps({"op": "read", "operation": 1, "offset": headMax}, ensure_ascii=False)
+    assert (
+        f"  [结果过长：以上是前 {headMax} 字，完整内容共 {len(text)} 字已保存；继续读取：{hint}]"
+        in modelEnv.requests[1].appendix
+    )
+    first, second = outcome.records
+    assert first.result.material == ""
+    assert second.operation.name == "read"
+    assert second.result.status == OperationStatus.DONE
+    last = len(text) - 1
+    assert second.result.modelText == (
+        f"[#1 的第 {headMax}–{last} 字（从 0 计；材料共 {len(text)} 字）]\n{text[headMax:]}\n[已到材料末尾]"
+    )
+
+
+async def test_runRequestReadsMaterialSavedByEarlierTask(modelEnv):
+    """跨任务：共享上下文的后续任务按历史块里的读取提示，读回前一个任务保存的材料"""
+    headMax = _DEFAULT_HEAD_MAX
+    text = "".join(str(i % 10) for i in range(headMax + 500))
+    modelEnv.outputs = [_batch({"op": "long"})]
+    first = await runRequest(_request(includeContext=True), capabilities=[_longTextCapability("long", text)])
+    assert first.status == TaskStatus.COMPLETED
+
+    modelEnv.outputs = [_batch({"op": "read", "operation": 1, "task": first.taskID, "offset": headMax})]
+    second = await runRequest(_request(includeContext=True), capabilities=[])
+
+    assert second.status == TaskStatus.COMPLETED
+    # 历史块里的读取提示带任务 ID，后续任务照抄即可
+    [historyText] = [
+        block[2] for block in modelEnv.prepare.await_args.kwargs["extraBlocks"]
+        if block[2].startswith("<WORK_CONTEXT_HISTORY>")
+    ]
+    hint = json.dumps({"op": "read", "task": first.taskID, "operation": 1}, ensure_ascii=False)
+    assert hint in historyText
+    [record] = second.records
+    assert record.result.status == OperationStatus.DONE
+    assert record.result.modelText.split("\n")[1] == text[headMax:]
 
 
 async def test_run_task_reads_registered_capabilities_per_task(modelEnv, monkeypatch):

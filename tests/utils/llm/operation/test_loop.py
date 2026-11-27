@@ -5,17 +5,23 @@ tests/utils/llm/operation/test_loop.py
 （prompt.py：协议说明、操作记录、未执行原因）。
 """
 
+import inspect
 import json
 import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
 
-from config import LLM_BATCH_MAX_OPERATIONS, LLM_TASK_MAX_MODEL_CALLS
+from config import (
+    LLM_BATCH_MAX_OPERATIONS,
+    LLM_COMPACT_DEFAULT_CAPACITY_CHARS,
+    LLM_RESULT_HEAD_RATIO,
+    LLM_TASK_MAX_MODEL_CALLS,
+)
 
 from utils.core.logger import LogLevel
 from utils.llm.operation import prompt as promptModule
-from utils.llm.operation.loop import runTask
+from utils.llm.operation.loop import _splitLongResult, runTask
 from utils.llm.operation.parser import parseBatch
 from utils.llm.operation.prompt import buildOperationInstructions, renderAppendix
 from utils.llm.operation.types import (
@@ -1131,6 +1137,73 @@ async def test_runTaskStopAfterFailureMarksRestSkippedThenStops():
 
 
 # ===========================================================================
+# 长结果：超过开头上限的结果拆成「开头 + 全文材料」
+# ===========================================================================
+
+def _fixedTextCapability(text: str) -> Capability:
+    """任何参数都合法、交回固定文字的能力。"""
+    return _FakeCapability(handle=lambda operation, task: _result(modelText=text)).build()
+
+
+def test_splitLongResultKeepsResultWithinLimit():
+    """恰好等于上限：原样返回同一个结果对象，没有材料"""
+    result = _result(modelText="果" * 50)
+
+    assert _splitLongResult(result, 50) is result
+
+
+def test_splitLongResultCutsHeadAndKeepsFullText():
+    """超过上限：开头留在 modelText，全文进 material 并记长度；状态与其他字段原样保留"""
+    result = OperationResult(status=OperationStatus.FAILED, modelText="果" * 80, display="展示")
+
+    split = _splitLongResult(result, 50)
+
+    assert split.modelText == "果" * 50
+    assert (split.material, split.materialChars) == ("果" * 80, 80)
+    assert (split.status, split.display) == (OperationStatus.FAILED, "展示")
+
+
+def test_splitLongResultKeepsCarriedMaterial():
+    """能力自带 material 交回（范围读取的一页）时以它为全文，不拿开头文字覆盖"""
+    page = OperationResult(
+        status=OperationStatus.DONE, modelText="页" * 60, material="全" * 300, materialChars=300,
+    )
+
+    split = _splitLongResult(page, 40)
+
+    assert split.modelText == "页" * 40
+    assert (split.material, split.materialChars) == ("全" * 300, 300)
+
+
+async def test_runTaskDoesNotSplitLongResultWithoutJournal():
+    """没有 journal（没有存储就没有材料）：全文照常进记录与续跑的操作记录，不出读取提示"""
+    text = "果" * 80
+    recordsOut = []
+    model = _FakeModel(_batch(_op(v="a"), end=False), _EMPTY_END)
+
+    outcome = await runTask(
+        task=_task(), capabilities=[_fixedTextCapability(text)], callModel=model,
+        recordsOut=recordsOut, resultHeadMaxChars=50,
+    )
+
+    result = outcome.records[0].result
+    assert result.modelText == text
+    assert (result.material, result.materialChars) == ("", 0)
+    assert recordsOut[0] is outcome.records[0]
+    assert f"  结果：{text}\n" in model.appendices[1]
+    assert "结果过长" not in model.appendices[1]
+
+
+def test_runTaskDefaultHeadLimitDerivesFromDefaultCapacity():
+    """未传 resultHeadMaxChars 时的默认上限 = 默认容量 × 比例，与压缩器的默认容量同源"""
+    default = inspect.signature(runTask).parameters["resultHeadMaxChars"].default
+
+    assert default == int(LLM_COMPACT_DEFAULT_CAPACITY_CHARS * LLM_RESULT_HEAD_RATIO)
+
+
+
+
+# ===========================================================================
 # prompt.py：协议说明
 # ===========================================================================
 
@@ -1294,6 +1367,25 @@ def test_renderAppendixDoesNotTruncateResultText():
     appendix = renderAppendix([_record(1, modelText=modelText)])
 
     assert f"  结果：{modelText}\n" in appendix
+
+
+def test_renderAppendixGivesReadHintForSavedMaterial():
+    """保存了材料的记录：结果后附读取提示，offset 接在已显示的开头之后"""
+    record = OperationRecord(
+        operation=Operation(index=3, name="tool", args={}),
+        result=OperationResult(status=OperationStatus.DONE, modelText="开头" * 10, materialChars=500),
+    )
+
+    appendix = renderAppendix([record])
+
+    hint = json.dumps({"op": "read", "operation": 3, "offset": 20}, ensure_ascii=False)
+    assert f"  [结果过长：以上是前 20 字，完整内容共 500 字已保存；继续读取：{hint}]\n" in appendix
+
+
+def test_renderAppendixHasNoReadHintWithoutMaterial():
+    appendix = renderAppendix([_record(1, modelText="果" * 4000)])
+
+    assert "结果过长" not in appendix
 
 
 

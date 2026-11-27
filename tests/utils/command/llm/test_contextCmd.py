@@ -307,3 +307,24 @@ async def test_receiptRendersInDetail(contextCmdStore, capsys):
     out = capsys.readouterr().out
     assert "回执：已发送" in out
     assert "正文：编辑后的正文" in out
+
+
+async def test_materialStateRendersInDetail(contextCmdStore, capsys):
+    """结果过长的记录：控制台只显示开头，并标明全文已保存 / 已释放，不展开全文"""
+    contextID, _ = await _seedChatContext(contextCmdStore)
+    savedTask, releasedTask = str(uuid4()), str(uuid4())
+    for taskID, index, result in (
+        (savedTask, 1, {"modelText": "开头" * 10, "display": "", "material": "全" * 5000, "materialChars": 5000}),
+        (releasedTask, 1, {"modelText": "开头" * 10, "display": "", "materialChars": 4000, "materialReleased": 4000}),
+    ):
+        await contextCmdStore.createTask(contextID, taskID)
+        await contextCmdStore.beginOperation(contextID, taskID, index, "tool", {})
+        await contextCmdStore.finishOperation(contextID, taskID, index, "done", result)
+        await contextCmdStore.finishTask(taskID, "completed", 1)
+
+    await handleContextCommand(["show", contextID[:8]], app=None)
+
+    out = capsys.readouterr().out
+    assert "材料：完整内容 5000 字，已保存" in out
+    assert "材料：完整内容 4000 字，已释放" in out
+    assert "全" not in out  # 控制台不展开全文（结果截断上限 2048 字，整段断言防不住）

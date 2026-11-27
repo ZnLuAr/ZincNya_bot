@@ -13,7 +13,7 @@ from config import LLM_BATCH_MAX_OPERATIONS
 
 from utils.llm.promptSafety import neutralizePromptDelimiters
 
-from .types import COMPACT_OPERATION_NAME, OperationRecord, OperationStatus
+from .types import COMPACT_OPERATION_NAME, READ_OPERATION_NAME, OperationRecord, OperationStatus
 
 
 
@@ -120,4 +120,11 @@ def _renderRecord(record: OperationRecord) -> list[str]:
         resultText = neutralizePromptDelimiters(result.modelText)
         resultText = resultText.replace("\n", "\n" + _RESULT_CONTINUATION_INDENT)
         lines.append(f"  结果：{resultText}")
+    if result.materialChars > 0:
+        # 结果过长：全文已保存，告诉模型从哪里接着读（offset 是开头之后的位置）
+        hint = {"op": READ_OPERATION_NAME, "operation": operation.index, "offset": len(result.modelText)}
+        lines.append(
+            f"  [结果过长：以上是前 {len(result.modelText)} 字，完整内容共 {result.materialChars} 字已保存；"
+            f"继续读取：{json.dumps(hint, ensure_ascii=False)}]"
+        )
     return lines

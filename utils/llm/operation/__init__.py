@@ -14,6 +14,7 @@ LLM 自带的发言与记忆操作能力在 utils/llm/capability/。
 
 from .types import (
     COMPACT_OPERATION_NAME,
+    READ_OPERATION_NAME,
     Capability,
     CompactionResult,
     Operation,
@@ -32,6 +33,7 @@ from .loop import runTask
 
 __all__ = [
     "COMPACT_OPERATION_NAME",
+    "READ_OPERATION_NAME",
     "Capability",
     "CompactionResult",
     "Operation",

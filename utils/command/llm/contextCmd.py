@@ -137,9 +137,17 @@ def _renderRecord(record: dict) -> list[str]:
 
     argsText = json.dumps(content.get("args", {}), ensure_ascii=False)
     lines.append("    参数：" + _truncate(argsText, _ARG_MAX_CHARS))
-    resultText = (content.get("result") or {}).get("modelText") or ""
+    saved = content.get("result") or {}
+    resultText = saved.get("modelText") or ""
     if resultText:
         lines.append("    结果：" + _truncate(resultText, _RESULT_MAX_CHARS))
+    # 结果过长的记录只显示开头：标明全文是已保存还是已释放，控制台不展开全文
+    released = saved.get("materialReleased")
+    if released:
+        lines.append(f"    材料：完整内容 {released} 字，已释放")
+    elif saved.get("material"):
+        total = saved.get("materialChars") or len(saved["material"])
+        lines.append(f"    材料：完整内容 {total} 字，已保存")
     receipt = content.get("receipt")
     if receipt:
         outcome = RECEIPT_OUTCOME_LABELS.get(receipt.get("outcome"), receipt.get("outcome", "?"))

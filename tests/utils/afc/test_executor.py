@@ -545,10 +545,10 @@ class TestRunToolCancel:
 
 
 class TestRunToolTruncate:
-    """测试 runTool 对过长返回文字的截断"""
+    """测试 runTool 对超过接收上限的返回文字的处理"""
 
-    async def test_result_at_limit_is_kept(self, installTool):
-        """长度恰好等于上限：原样交回"""
+    async def test_result_at_limit_is_kept(self, installTool, mockLog):
+        """长度恰好等于上限：原样交回，不记超限"""
         text = "字" * AFC_TOOL_RESULT_MAX_CHARS
 
         async def longText() -> str:
@@ -559,9 +559,10 @@ class TestRunToolTruncate:
         result = await runTool("fake.longText", {})
 
         assert result == OperationResult(status=OperationStatus.DONE, modelText=text)
+        assert all(call.args[0] != "AFC 返回内容超接收上限" for call in mockLog.await_args_list)
 
-    async def test_result_over_limit_is_truncated(self, installTool):
-        """超出一个字符：保留前上限个字符并加截断标注，仍记成功"""
+    async def test_result_over_limit_notes_original_length(self, installTool, mockLog):
+        """超出一个字符：保留前上限个字符，开头注明原文总长与未取得，仍记成功"""
         text = "字" * AFC_TOOL_RESULT_MAX_CHARS + "尾"
 
         async def longText() -> str:
@@ -571,7 +572,12 @@ class TestRunToolTruncate:
 
         result = await runTool("fake.longText", {})
 
+        note = executor._TRUNCATED_NOTE_TEMPLATE.format(total=len(text), kept=AFC_TOOL_RESULT_MAX_CHARS)
         assert result.status is OperationStatus.DONE
-        assert result.modelText == "字" * AFC_TOOL_RESULT_MAX_CHARS + executor._TRUNCATED_NOTE
+        # 说明在开头：操作循环只把开头交给模型，追加在末尾会落进保存的材料里
+        assert result.modelText == note + "字" * AFC_TOOL_RESULT_MAX_CHARS
         assert "尾" not in result.modelText
-        assert "已截断" in result.modelText
+        assert f"原文共 {len(text)} 字" in result.modelText
+        assert "其余部分未取得" in result.modelText
+        titles = [call.args[0] for call in mockLog.await_args_list]
+        assert titles.index("AFC 返回内容超接收上限") < titles.index("AFC 执行成功")

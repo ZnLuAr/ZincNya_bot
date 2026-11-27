@@ -23,6 +23,7 @@ from utils.llm.config import ContextTier
 from utils.llm.operation.prompt import renderSummaryBlock
 from utils.llm.operation.types import (
     COMPACT_OPERATION_NAME,
+    READ_OPERATION_NAME,
     Operation,
     OperationRecord,
     OperationStatus,
@@ -214,11 +215,32 @@ def renderHistoryRecord(record: dict) -> str:
         # 先中和再截断，避免截断把中和产生的标记劈成两半
         resultText = neutralizePromptDelimiters(resultText).replace("\n", "\n    ")
         lines.append(f"  结果：{resultText[:_HISTORY_RESULT_LEN]}")
+    lines.extend(_renderMaterialNote(content.get("result") or {}, record))
     receipt = content.get("receipt")
     if receipt:
         outcome = RECEIPT_OUTCOME_LABELS.get(receipt.get("outcome"), receipt.get("outcome", "?"))
         lines.append(f"  回执：{outcome}")
     return "\n".join(lines)
+
+
+def _renderMaterialNote(saved: dict, record: dict) -> list[str]:
+    """
+    历史块里结果过长的记录只显示开头；这里标明全文是已保存（附读取入口）还是已释放。
+
+    读取按任务与操作序号定位而不是行位置：历史块渲染之后上下文还可能被压缩重排，
+    位置会变，(taskID, operationIndex) 不会。
+    """
+    released = saved.get("materialReleased")
+    if released:
+        return [f"  [结果过长：完整内容（{released} 字）已释放，无法再读取]"]
+    if not saved.get("material"):
+        return []
+    total = saved.get("materialChars") or len(saved["material"])
+    hint = {"op": READ_OPERATION_NAME, "task": record["taskID"], "operation": record["operationIndex"]}
+    return [
+        f"  [结果过长：以上只是开头，完整内容共 {total} 字已保存；"
+        f"按范围读取：{json.dumps(hint, ensure_ascii=False)}]"
+    ]
 
 
 
@@ -255,6 +277,10 @@ class ContextJournal:
             if record.result.chatRowID is not None:
                 # 供补新流程按记录 ID 排除已呈现的发言（extractSentRowIDs）
                 content["chatRowID"] = record.result.chatRowID
+            if record.result.material:
+                # 结果过长时全文随记录落盘（密文），内存里的副本由循环在此之后剥离
+                content["material"] = record.result.material
+                content["materialChars"] = record.result.materialChars
         await self.store.finishOperation(
             self.contextID, self.taskID, record.operation.index,
             record.result.status.value, content,

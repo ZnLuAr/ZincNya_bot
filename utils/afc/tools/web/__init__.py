@@ -21,6 +21,7 @@ from .config import WEB_FETCH_MAX_CHARS, WEB_SEARCH_QUERY_MAX_CHARS
 
 
 _TRUNCATED_NOTE = "（内容过长，只保留了开头部分）"
+_TRUNCATED_NOTE_TEMPLATE = "（内容过长：原文共 {total} 字，只保留前 {kept} 字）"
 
 
 # ==============================================================================
@@ -77,7 +78,9 @@ def _formatResult(result: dict) -> str:
     """把抓取结果排成给模型看的文字：地址、标题、截断标注、正文。"""
     text = result["text"]
     truncated = result["truncatedBytes"]
+    note = _TRUNCATED_NOTE
     if len(text) > WEB_FETCH_MAX_CHARS:
+        note = _TRUNCATED_NOTE_TEMPLATE.format(total=len(text), kept=WEB_FETCH_MAX_CHARS)
         text = text[:WEB_FETCH_MAX_CHARS]
         truncated = True
 
@@ -85,7 +88,7 @@ def _formatResult(result: dict) -> str:
     if result["title"]:
         lines.append(f"标题：{result['title']}")
     if truncated:
-        lines.append(_TRUNCATED_NOTE)
+        lines.append(note)
     lines.append("")
     lines.append(text)
 

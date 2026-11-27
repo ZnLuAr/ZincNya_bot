@@ -276,9 +276,13 @@ LLM_COMPACT_TRIGGER_RATIO = 0.8            # 输入占用达到可用容量的�
 LLM_COMPACT_DEFAULT_CAPACITY_CHARS = 60000 # 未配置容量时的保守默认容量（字符）
 LLM_COMPACT_KEEP_TAIL_RATIO = 0.25         # 压缩后保留尾部原文记录的体量比例
 
+# LLM 长材料相关常量（结果过长的操作只把开头交给模型，全文由上下文存储保管、按范围读取）
+LLM_RESULT_HEAD_RATIO = 0.25                # 单条结果保留开头的长度占输入容量的比例，超出部分保存为材料
+LLM_MATERIAL_MAX_TOTAL_CHARS = 1000000      # 单个对话上下文保存的材料总量上限（字符），超出时从最早的释放
+
 # AFC（工具箱）相关常量
 AFC_TOOL_TIMEOUT_SECONDS = 15              # 单次工具执行超时（秒），防工具卡死任务
-AFC_TOOL_RESULT_MAX_CHARS = 8000           # 单次工具返回文字的长度上限（字符），超出截断并标注
+AFC_TOOL_RESULT_MAX_CHARS = 200000         # 单次工具返回文字的接收上限（字符）：超出部分不接收，结果里注明原文总长
 
 
 

@@ -81,12 +81,18 @@ class OperationResult:
     modelText 在下一次调用时交给模型；display 给 ops 看，留空时展示 modelText。
     chatRowID 是发言落进聊天库的记录 ID（仅发言类操作有值）——补新流程按它
     跳过已呈现的发言，避免同一条话在操作记录和聊天补入里出现两次。
+
+    material 是结果过长时被循环拆出的全文：modelText 只留开头，全文交给上下文
+    存储保管后从内存记录里剥离，读取一律走存储；materialChars 是全文长度，
+    剥离后仍保留，0 表示这条结果没有保存材料。
     """
 
     status: OperationStatus
     modelText: str = ""
     display: str = ""
     chatRowID: int | None = None
+    material: str = ""
+    materialChars: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -165,6 +171,10 @@ class OperationJournal(Protocol):
 # 压缩操作在记录里的 name；循环构造压缩操作、渲染层按它识别压缩行、
 # 持久层写入摘要行时用它当操作名——三处共用同一个名字
 COMPACT_OPERATION_NAME = "compact"
+
+# 范围读取能力的操作名；渲染层写读取提示时引用它。放在这里而不是能力包里，
+# 是因为渲染层 import 能力包会成环（能力包 → 循环 → 渲染层）
+READ_OPERATION_NAME = "read"
 
 
 @dataclass(frozen=True, kw_only=True)

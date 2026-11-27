@@ -20,11 +20,16 @@ from config import (
     LLM_COMPACT_KEEP_TAIL_RATIO,
     LLM_COMPACT_TRIGGER_RATIO,
     LLM_MAX_CONTEXT_MESSAGES,
+    LLM_RESULT_HEAD_RATIO,
 )
 
 from utils.core.logger import logSystemEvent, LogLevel
 from utils.chatHistory import loadMessagesSince
-from utils.llm.capability import makeCollectingMemoryCapability, makeCollectingMessageCapability
+from utils.llm.capability import (
+    makeCollectingMemoryCapability,
+    makeCollectingMessageCapability,
+    makeReadCapability,
+)
 from utils.llm.client import ModelInput, appendToUserContent, prepareModelInput, requestModelOutput
 from utils.llm.config import getContextInputCapacityChars
 from utils.llm.context.basis import registerTaskBasis
@@ -118,6 +123,12 @@ def _buildTaskMetadata(request: TaskRequest, task: TaskInfo, fork: ForkStart | N
             "retryNote": fork.retryNote[:_REQUEST_SNIPPET_LEN],
         }
     return metadata
+
+
+def _resultHeadMaxChars() -> int:
+    """单条结果的开头上限：输入容量 × 比例；与压缩器同源取容量，容量放宽时一起放宽。"""
+    capacity = getContextInputCapacityChars() or LLM_COMPACT_DEFAULT_CAPACITY_CHARS
+    return int(capacity * LLM_RESULT_HEAD_RATIO)
 
 
 def _makeCompactor(store, contextID: str, taskID: str, modelInput: ModelInput):
@@ -430,15 +441,23 @@ async def runRequest(
                     return await requestModelOutput(modelInput, instructions=instructions, appendix=appendix)
 
                 try:
+                    headMaxChars = _resultHeadMaxChars()
                     outcome = await runTask(
                         task=task,
-                        capabilities=[*capabilities, *listCapabilities()],
+                        capabilities=[
+                            *capabilities,
+                            makeReadCapability(
+                                store=store, liveRecords=liveRecords, headMaxChars=headMaxChars,
+                            ),
+                            *listCapabilities(),
+                        ],
                         callModel=_callModel,
                         journal=ContextJournal(store, contextID, task.taskID),
                         inheritedRecords=fork.inheritedRecords if fork is not None else (),
                         recordsOut=liveRecords,
                         compactor=compactor,
                         progressCallback=progressCallback,
+                        resultHeadMaxChars=headMaxChars,
                     )
                 except asyncio.CancelledError:
                     await _finishInterrupted(store, task.taskID, modelCalls)

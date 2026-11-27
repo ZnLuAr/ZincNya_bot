@@ -8,9 +8,14 @@ utils/llm/operation/loop.py
 """
 
 import asyncio
+from dataclasses import replace
 from typing import Awaitable, Callable
 
-from config import LLM_TASK_MAX_MODEL_CALLS
+from config import (
+    LLM_COMPACT_DEFAULT_CAPACITY_CHARS,
+    LLM_RESULT_HEAD_RATIO,
+    LLM_TASK_MAX_MODEL_CALLS,
+)
 
 from utils.core.logger import logSystemEvent, LogLevel
 
@@ -38,6 +43,9 @@ _SUCCESS_STATUSES = (OperationStatus.DONE, OperationStatus.SUBMITTED)
 
 _LOG_DETAIL_LEN = 200
 
+# 调用方未传 resultHeadMaxChars 时的默认值：按默认输入容量折算（与压缩器的默认容量同源）
+_DEFAULT_RESULT_HEAD_MAX_CHARS = int(LLM_COMPACT_DEFAULT_CAPACITY_CHARS * LLM_RESULT_HEAD_RATIO)
+
 
 
 
@@ -52,6 +60,7 @@ async def runTask(
     recordsOut: list[OperationRecord] | None = None,
     compactor: TaskCompactor | None = None,
     progressCallback: Callable[[int, int], Awaitable[None]] | None = None,
+    resultHeadMaxChars: int = _DEFAULT_RESULT_HEAD_MAX_CHARS,
 ) -> TaskOutcome:
     """
     运行一个任务直到结束。
@@ -76,6 +85,10 @@ async def runTask(
         progressCallback: async (modelCalls, operationCount) -> None，每次模型
                    调用成功返回后触发（含压缩调用），供运行中状态卡展示任务
                    余额；回调必须自行兜底，抛出的异常按任务异常终止处理
+        resultHeadMaxChars: 单条结果的开头上限。超出的结果只把开头留在
+                   modelText，全文作为材料随记录交给 journal 保存；保存成功后
+                   内存记录里的全文即剥离（只留长度标记），读取一律走存储。
+                   没有 journal 时不拆分——没有存储就没有材料
 
     模型请求抛出的异常不向外抛，记入 TaskOutcome.error；CancelledError 照常传播。
     """
@@ -262,6 +275,10 @@ async def runTask(
                     result = OperationResult(status=OperationStatus.SKIPPED)
                 else:
                     result = await _handleOne(active[operation.name], operation, task)
+                    # 没有存储就没有材料：不拆分，全文照常交给模型
+                    # （只有不经 runRequest 的直调才会没有 journal）
+                    if journal is not None:
+                        result = _splitLongResult(result, resultHeadMaxChars)
 
             record = OperationRecord(operation=operation, result=result, taskID=task.taskID)
             records.append(record)
@@ -278,6 +295,14 @@ async def runTask(
                         f"调用，操作 #{operation.index}", e,
                     )
                     return _outcome(TaskStatus.FAILED, f"操作 #{operation.index} 的结果保存失败", e)
+                if record.result.material:
+                    # 全文已由存储保管：内存里只留开头与长度标记，记录随任务被
+                    # 长期持有（审核分叉重试），不能把每条长结果的全文都带着
+                    record = replace(record, result=replace(record.result, material=""))
+                    records[-1] = record
+                    renderRecords[-1] = record
+                    if recordsOut is not None:
+                        recordsOut[-1] = record
             if stoppedBeforeExecution:
                 await _logStopped(task, modelCalls, maxModelCalls, f"操作 #{operation.index} 执行前保存期间")
                 return _outcome(TaskStatus.STOPPED, f"操作 #{operation.index} 执行前保存期间收到停止信号")
@@ -349,6 +374,19 @@ async def _handleOne(capability: Capability, operation: Operation, task: TaskInf
             status=OperationStatus.UNCERTAIN,
             modelText=f"处理时出错（{type(e).__name__}），无法确认是否已经生效",
         )
+
+
+def _splitLongResult(result: OperationResult, maxChars: int) -> OperationResult:
+    """
+    结果文字超过开头上限时拆成「开头 + 全文材料」。
+
+    对一切能力一视同仁——循环不认识「工具」或「网页」，只知道结果有多长。
+    能力自带 material 交回时以它为全文，不拿开头文字覆盖。
+    """
+    if len(result.modelText) <= maxChars:
+        return result
+    full = result.material or result.modelText
+    return replace(result, modelText=result.modelText[:maxChars], material=full, materialChars=len(full))
 
 
 async def _logRejected(task: TaskInfo, modelCalls: int, maxModelCalls: int, reason: str) -> None:

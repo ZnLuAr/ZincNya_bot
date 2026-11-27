@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from curl_cffi.requests.errors import RequestsError
 
+from config import AFC_TOOL_RESULT_MAX_CHARS
+
 from utils.afc.errors import ToolError
-from utils.afc.tools.web import readURL, searchWeb, _formatResult
+from utils.afc.tools.web import readURL, searchWeb, _formatResult, _TRUNCATED_NOTE_TEMPLATE
 from utils.afc.tools.web.config import (
     WEB_FETCH_MAX_CHARS,
     WEB_FETCH_BLOCKED_HOSTS,
@@ -426,13 +428,29 @@ async def test_read_url_fetch_failure_raises():
 
 
 def test_format_result_truncates_long_text():
-    """正文超过上限时截断并标注"""
+    """正文超过上限时截断并标注原文总长"""
     output = _formatResult(_okResult(text="x" * (WEB_FETCH_MAX_CHARS + 50), title=""))
 
-    assert "只保留了开头部分" in output
+    note = _TRUNCATED_NOTE_TEMPLATE.format(total=WEB_FETCH_MAX_CHARS + 50, kept=WEB_FETCH_MAX_CHARS)
+    assert note in output
     assert "标题：" not in output
     assert output.endswith("x" * WEB_FETCH_MAX_CHARS)
     assert "x" * (WEB_FETCH_MAX_CHARS + 1) not in output
+
+
+def test_fetch_max_chars_stays_below_receive_limit():
+    """正文上限要给地址、标题和标注留余量，整条结果才不会被 AFC 执行器再截一次"""
+    assert AFC_TOOL_RESULT_MAX_CHARS - WEB_FETCH_MAX_CHARS >= 2000
+
+
+def test_format_result_hands_over_long_text_intact():
+    """长正文原样交出：容量由操作循环负责（只把开头交给模型、余下保存为材料），工具不截"""
+    text = "y" * 100000
+
+    output = _formatResult(_okResult(text=text, title=""))
+
+    assert "只保留了开头部分" not in output
+    assert output.endswith(text)
 
 
 def test_format_result_marks_byte_truncation():

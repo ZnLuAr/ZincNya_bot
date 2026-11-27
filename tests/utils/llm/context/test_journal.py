@@ -1,6 +1,8 @@
 """验证操作日志的持久化内容、记忆正文过滤和跳过状态转换。"""
 
+import json
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 from cryptography.fernet import Fernet
@@ -176,6 +178,47 @@ async def test_historyBlockMemoryActionShowsOnlyReferenceFields(journalEnv):
     assert "#1 memory_action → 已送审" in text
     assert "私密记忆正文" not in text
     assert "\n  结果" not in text, "记忆操作落盘结果为空，历史块不应有结果行"
+
+
+async def _finishWithMaterial(journal, index: int, *, text: str):
+    operation = Operation(index=index, name="tool", args={})
+    await journal.beforeOperation(operation)
+    await journal.afterOperation(OperationRecord(
+        operation=operation,
+        result=OperationResult(
+            status=OperationStatus.DONE, modelText=text[:10], material=text, materialChars=len(text),
+        ),
+    ))
+
+
+async def test_longResultMaterialIsPersistedWithRecord(journalEnv):
+    """结果过长时的全文随结果落盘，长度标记一并保存"""
+    journal, store, _ = journalEnv
+    await _finishWithMaterial(journal, 1, text="全文材料私密正文")
+
+    result = (await store.readRecords(journal.contextID))[0]["content"]["result"]
+    assert result == {
+        "modelText": "全文材料私密正文", "display": "",
+        "material": "全文材料私密正文", "materialChars": 8,
+    }
+
+
+async def test_historyBlockGivesReadHintForSavedMaterial(journalEnv):
+    """历史块只显示开头；已保存的材料附读取入口，按任务与序号定位——行位置与序号不同也不受影响"""
+    journal, store, _ = journalEnv
+    # 更早的任务先占一行：材料记录的行位置是 2，操作序号仍是 1
+    earlierTask = str(uuid4())
+    await store.createTask(journal.contextID, earlierTask)
+    await store.beginOperation(journal.contextID, earlierTask, 1, "message", {"text": "更早的任务"})
+    await store.finishOperation(journal.contextID, earlierTask, 1, "done", {"modelText": "好", "display": ""})
+    await _finishWithMaterial(journal, 1, text="全" * 500)
+
+    _, _, text = await buildHistoryBlock(store, journal.contextID)
+
+    assert "#2 tool → 已完成" in text
+    assert "完整内容共 500 字已保存" in text
+    hint = json.dumps({"op": "read", "task": "journal-task", "operation": 1}, ensure_ascii=False)
+    assert hint in text
 
 
 async def test_historyBlockDropsOldestWhenOverBudget(journalEnv, monkeypatch):
@@ -379,3 +422,34 @@ def test_historyRecordRendersReceiptLine():
     assert "已送审" in text
     assert "回执：已发送" in text
     assert "编辑后的正文" not in text
+
+
+def test_historyRecordNotesReleasedMaterialWithoutReadHint():
+    """材料已被上限释放：标明原字数与无法读取，不再给读取入口"""
+    record = {
+        "position": 1, "taskID": "t", "operationIndex": 1, "status": "done",
+        "content": {"name": "tool", "args": {}, "result": {
+            "modelText": "开头", "display": "", "materialChars": 500, "materialReleased": 500,
+        }},
+    }
+
+    text = renderHistoryRecord(record)
+
+    assert "[结果过长：完整内容（500 字）已释放，无法再读取]" in text
+    assert "read" not in text
+
+
+@pytest.mark.parametrize("result", [
+    {"modelText": "ok", "display": ""},                                   # 短结果
+    {"modelText": "开头", "display": "", "materialChars": 500},           # 只有长度标记（内存记录形态）
+])
+def test_historyRecordWithoutStoredMaterialHasNoMaterialNote(result):
+    """没有落盘材料的记录不出材料提示：短结果本就完整，只有长度标记的形态不该出现在库里"""
+    record = {
+        "position": 1, "taskID": "t", "operationIndex": 1, "status": "done",
+        "content": {"name": "tool", "args": {}, "result": result},
+    }
+
+    text = renderHistoryRecord(record)
+
+    assert "结果过长" not in text

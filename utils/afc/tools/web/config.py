@@ -33,8 +33,10 @@ WEB_FETCH_MAX_BYTES = 512 * 1024
 # 输出配置
 # ==============================================================================
 
-# 交给模型的正文长度上限（字符）；要小于 AFC_TOOL_RESULT_MAX_CHARS，给地址和标题留出余量
-WEB_FETCH_MAX_CHARS = 7000
+# 正文长度上限（字符）。工具把取得的正文全量交出，由 LLM 操作循环按输入容量决定
+# 开头保留多少、余下的保存为材料按范围读取；这里的上限只兜住极端页面，与 AFC 的接收上限
+# （根 config 的 AFC_TOOL_RESULT_MAX_CHARS，200000）对齐并留 2000 给地址和标题
+WEB_FETCH_MAX_CHARS = 198000
 
 
 # ==============================================================================
@@ -48,7 +50,7 @@ WEB_SEARCH_ENGINE = "duckduckgo"
 WEB_SEARCH_MAX_RESULTS = 8
 
 # 单条结果摘要的长度上限（字符）；条数 × (标题 + 链接 + 摘要) 的总量远小于
-# AFC_TOOL_RESULT_MAX_CHARS，无需单独的总长上限
+# AFC_TOOL_RESULT_MAX_CHARS，无需单独的总长上限（且远低于结果的开头上限）
 WEB_SEARCH_SNIPPET_MAX_CHARS = 200
 
 # 搜索词的长度上限（字符）

@@ -170,6 +170,51 @@ async def test_journalCallsSurroundHandlerAndRecordSkippedOperations():
     assert [record.result.status for record in outcome.records] == [OperationStatus.FAILED, OperationStatus.SKIPPED]
 
 
+def _longTextCapability(text: str) -> Capability:
+    """_batch 发出的是 message 操作：能力名要与之一致，否则整批被拒、什么都执行不到。"""
+    return Capability(
+        name="message", describe=lambda task: "发送消息",
+        validate=AsyncMock(return_value=None),
+        handle=AsyncMock(return_value=OperationResult(status=OperationStatus.DONE, modelText=text)),
+    )
+
+
+async def test_journalReceivesFullMaterialBeforeMemoryRecordIsStripped():
+    """全文随记录交给 journal；保存成功后内存里的同一份记录剥离全文，只留开头与长度标记"""
+    journal = _journal()
+    recordsOut = []
+
+    outcome = await runTask(
+        task=_task(), capabilities=[_longTextCapability("材" * 120)], callModel=AsyncMock(return_value=_batch("x")),
+        journal=journal, recordsOut=recordsOut, resultHeadMaxChars=40,
+    )
+
+    saved = journal.afterOperation.await_args.args[0]
+    assert (saved.result.modelText, saved.result.material) == ("材" * 40, "材" * 120)
+    assert outcome.records[0].result.material == ""
+    assert outcome.records[0].result.materialChars == 120
+    # 与调用方共用的列表里是剥离后的同一条记录
+    assert recordsOut[0] is outcome.records[0]
+    assert recordsOut[0].result.material == ""
+
+
+async def test_persistedMaterialIsReadableFromStoreAfterStripping(persistedJournal):
+    """端到端：存储里按任务与序号读得到全文，内存记录已不含全文"""
+    text = "材" * 200
+    recordsOut = []
+
+    outcome = await runTask(
+        task=_task(), capabilities=[_longTextCapability(text)], callModel=AsyncMock(return_value=_batch("x")),
+        journal=persistedJournal, recordsOut=recordsOut, resultHeadMaxChars=50,
+    )
+
+    assert outcome.records[0].result.material == ""
+    assert recordsOut[0].result.materialChars == 200
+    assert await persistedJournal.store.readMaterial(persistedJournal.contextID, "persistence-task", 1) == {
+        "material": text, "materialChars": 200,
+    }
+
+
 @pytest.mark.parametrize("phase", ["checkReady", "beforeOperation", "afterOperation"])
 async def test_journalCancellationPropagatesAndBlocksRemainingOperations(phase):
     """journal 的取消应原样向上传播，不能吞成任务失败或启动后续操作。"""
