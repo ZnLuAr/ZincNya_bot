@@ -1,6 +1,6 @@
 # LLM Handler 架构文档
 
-> 最后更新：2026-11-15
+> 最后更新：2026-11-27
 >
 > Written by ZincNya~ ❤
 
@@ -114,7 +114,8 @@ utils/llm/
 ├── capability/
 │   ├── message.py      # 发言能力：说明、校验、三态送出、错误分类与重发
 │   ├── memory.py       # 记忆操作能力：说明、校验、自动执行或送审
-│   └── reaction.py     # 回应能力：给触发消息加 emoji reaction，不经审核
+│   ├── reaction.py     # 回应能力：给触发消息加 emoji reaction，不经审核
+│   └── material.py     # 范围读取能力（read）：分段读取结果过长的操作保存的完整内容，只读存储，不经审核
 ├── review/
 │   ├── items.py        # 审核项的创建与存取（控制台队列与 Telegram 的 bot_data）
 │   ├── cards.py        # Telegram 审核卡的文字与键盘
@@ -164,7 +165,7 @@ flowchart TD
     N --> O
 ```
 
-模型的每次输出是一批操作：发言（`message`）、记忆操作（`memory_action`）和工具调用（`tool`）都是操作。操作循环（`utils/llm/operation/`）按顺序校验并处理它们，把每个操作的实际结果交还模型，直到模型声明结束或模型调用次数达到 `LLM_TASK_MAX_MODEL_CALLS`。工具调用一侧的细节见 [afc.md](afc.md)。
+模型的每次输出是一批操作：发言（`message`）、记忆操作（`memory_action`）、工具调用（`tool`）和范围读取（`read`）都是操作。操作循环（`utils/llm/operation/`）按顺序校验并处理它们，把每个操作的实际结果交还模型，直到模型声明结束或模型调用次数达到 `LLM_TASK_MAX_MODEL_CALLS`。工具调用一侧的细节见 [afc.md](afc.md)。
 
 ---
 
@@ -220,7 +221,7 @@ flowchart TD
     H --> I[派生 userMessage]
     I --> J[runRequest：prepareModelInput 准备一次模型输入]
     J --> K[操作循环：每次调用模型走 requestModelOutput]
-    K --> L[模型输出的操作：message / memory_action / tool]
+    K --> L[模型输出的操作：message / memory_action / tool / read]
 ```
 
 **展示线**（给人类管理员看的）——由同一批 `MessageInput` 独立派生：
@@ -334,6 +335,8 @@ async def _runLLMPipeline(*, debounceKey: str, context):
 **审核分叉重试**：回复审核项携带 `forkOf`（分叉定位），重试以目标操作为分叉点创建新任务——`forkContext` 在复制事务内按操作身份（来源任务 + 序号）解析分叉点，复制父上下文到该处为止（解析与复制同事务，无压缩重排竞态窗口），模型输入直接复用并附重试意图块。任务登记（模型输入与操作记录）驻内存（`utils/llm/context/basis.py`），TTL 与审核条目对齐、超 32 条淘汰最旧，过期或被淘汰的卡片失去重试能力但不影响批准/取消/编辑。console/chatScreen 审核面的重试固定回 console 队列，不随运行期 `autoMode` 漂移。
 
 **工作上下文压缩（compact）**：每次调用模型前，输入字符量（system 消息 + 操作说明 + user 文本 + 操作记录渲染；图片的 base64 载荷不占文本容量，不计入）达到容量阈值（`contextInputCapacityChars`，未配置时 `LLM_COMPACT_DEFAULT_CAPACITY_CHARS=60000`；触发比 `LLM_COMPACT_TRIGGER_RATIO=0.8`）时，把操作记录前段交给一次摘要调用压成 `[前情摘要]`，尾部按 `LLM_COMPACT_KEEP_TAIL_RATIO=0.25` 保留原文。压缩是一条真实操作记录（`name="compact"`，摘要正文即操作结果），渲染与分叉语义和普通操作一致：计入任务记录与「操作 N 个」计数（状态卡与任务日志可见），序号由循环提前分配给压缩、新操作从它之后接续；持久层同事务删前段、插压缩行并把保留行重排连续。旧库已有的旧版摘要行读取时兼容渲染，无需迁移。摘要调用计入 16 次调用上限，只剩一次额度时不发起；没有记录可压（首轮且无继承记录）时也不进入压缩，不占额度；摘要调用失败或空返回时记 WARNING 降级继续，本任务不再尝试（提前分配的序号不回收，后续操作序号跳一号）。已被压缩清理的操作不能再作为分叉点。
+
+**长结果**：能力交回的文字可能很长（网页、搜索结果），接收上限与开头上限分两层。执行器先按接收上限 `AFC_TOOL_RESULT_MAX_CHARS`（200000 字符）截断并在开头注明原文总长（超出部分没有取得——说明放在开头，模型不必读到材料的最后一页才知道原文不完整）；循环再把每条结果按开头上限拆开——开头上限是输入容量（`contextInputCapacityChars`，未配置时 60000）× `LLM_RESULT_HEAD_RATIO`（0.25，默认 15000 字）。开头留在结果的 `modelText` 交给模型，全文作为材料（`material`）随操作记录存进这份库（密文），任务内的 `<OPERATION_LOG>` 与历史块 `<WORK_CONTEXT_HISTORY>` 里该记录的结果行下各附一条 `read` 操作的读取提示（任务内 `{"op": "read", "operation": N, "offset": 开头长度}`，历史块 `{"op": "read", "task": "<taskID>", "operation": N}`）。`read` 是随基础能力提供的只读操作（`utils/llm/capability/material.py`，不经审核）：按任务与操作序号定位记录（compact 重排不影响），每页不超过开头上限减 200 字，页结果不会再被拆分；材料不存在、已释放或范围越界都以明确的失败原因交回模型。材料落盘成功后即从内存记录剥离（任务登记只留字数），读取一律走存储（`ContextStore.readMaterial`）；材料随记录的生命周期存亡——压缩清理、闲置删除、分叉复制一并处理。单个上下文的材料总量超过 `LLM_MATERIAL_MAX_TOTAL_CHARS`（1000000 字）时，在写入的同一事务里从最早的材料释放（删正文、记 `materialReleased`），刚写入的那条不释放；被释放的记录在提示里写明无法再读取。控制台 `llm context show` 只标明「材料：完整内容 N 字，已保存 / 已释放」，不展开全文。
 
 审核终结时回执会写回操作记录（`writeReviewReceipt`，`utils/llm/review/actions.py`）：发送（含编辑后发送）记结局、实际正文与发言落库的记录 ID（`chatRowID`，聊天补新据此排除已呈现的发言），取消记结局；回执是送审之后追加的事实，不改写记录状态。目标记录已被清理或压缩时落空记 WARNING，不影响审核动作。（目标行为见[内部设计](internal/llm-message-action-loop.md)。）
 

@@ -72,7 +72,7 @@ DuckDuckGo 按 TLS 指纹反爬：Python 默认指纹的请求（aiohttp 等）�
 | `WEB_FETCH_MAX_RETRIES` / `WEB_FETCH_RETRY_BACKOFF_SECONDS` | 网络错误时的重试次数与退避（搜索沿用） |
 | `WEB_FETCH_REDIRECT_LIMIT` | 最多跟随的 redirect 跳数 |
 | `WEB_FETCH_MAX_BYTES` | 响应体读取上限 |
-| `WEB_FETCH_MAX_CHARS` | 交给模型的正文长度上限 |
+| `WEB_FETCH_MAX_CHARS` | 正文长度上限（与 AFC 接收上限对齐；超长正文由 LLM 操作循环保存为材料、按范围读取，不在这里截到几千字） |
 | `WEB_FETCH_BLOCKED_HOSTS` | 拒绝访问的 hostname（搜索结果同样剔除） |
 | `WEB_SEARCH_ENGINE` | 搜索引擎选择，当前只有 `duckduckgo` |
 | `WEB_SEARCH_MAX_RESULTS` | 一次搜索返回的结果条数上限 |

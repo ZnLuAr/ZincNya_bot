@@ -1,6 +1,6 @@
 # AFC 错误处理规范
 
-> 最后更新：2026-11-12
+> 最后更新：2026-11-27
 >
 > Written by ZincNya~ ❤
 
@@ -153,7 +153,7 @@ async def toolEntry(...) -> str:
 **职责**：运行工具函数，把每种情况落成一个明确的结果（已完成 / 失败）交回操作循环。
 
 **规则**：
-- 工具函数返回字符串 → 记为已完成，返回值交给 LLM（超过 `AFC_TOOL_RESULT_MAX_CHARS` 时截断并标注）
+- 工具函数返回字符串 → 记为已完成，返回值交给 LLM；超过接收上限 `AFC_TOOL_RESULT_MAX_CHARS`（200000 字符）时只保留前一段并注明原文总长（超出部分没有取得），记一条 WARNING。上限之内的长度问题（开头保留多少、余下怎么读）由操作循环负责
 - 工具函数抛 `ToolError` / `ToolDependencyError` → 记为失败，异常消息原文交给 LLM；消息为空时换成「工具没有给出失败原因」
 - 工具函数抛其他异常 → 记为失败，LLM 只看到 `工具 <名称> 内部出错（<异常类名>）`
 - 执行超过 `AFC_TOOL_TIMEOUT_SECONDS`、返回值不是字符串 → 记为失败
@@ -244,7 +244,7 @@ class SpecificError(MyToolError):
 
 ### 何时记日志
 
-executor 对每次执行都会记一条，工具不用重复操心：
+executor 对每次执行至少记一条，工具不用重复操心：
 
 | 场景 | 级别 | 事件名 |
 |------|------|--------|
@@ -253,6 +253,7 @@ executor 对每次执行都会记一条，工具不用重复操心：
 | 预期外错误（其他异常） | ERROR | `AFC 执行异常` |
 | 工具执行超时 | WARNING | `AFC 执行超时` |
 | 返回值不是字符串 | ERROR | `AFC 返回值类型不符` |
+| 返回值超过接收上限 `AFC_TOOL_RESULT_MAX_CHARS` | WARNING | `AFC 返回内容超接收上限` |
 | 执行中途被取消 | WARNING | `AFC 执行被取消` |
 
 工具想留下更细的现场（查的是哪个城市、算的是哪条表达式），可以在入口处再记一条自己的事件，事件名由工具自己起，如 `<tool>_input_error` / `<tool>_dependency_error`。

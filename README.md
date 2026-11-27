@@ -125,7 +125,7 @@ ZincNya_bot/
 │   ├── whitelist.json              # 白名单（不会被提交）
 │   ├── operators.json              # 管理员权限配置（不会被提交）
 │   ├── chatHistory.db              # 聊天记录数据库（content 字段加密，不会被提交）
-│   ├── .chatKey                    # 字段级加密共用密钥（三库共用，不会被提交）
+│   ├── .chatKey                    # 字段级加密共用密钥（四库共用，不会被提交）
 │   ├── todos.db                    # 待办事项数据库（content 字段加密，不会被提交）
 │   ├── afcToolsBuiltin.json        # 内置 AFC 工具清单（manifest）
 │   ├── afcTools.json               # AFC 工具启用与审批开关（不会被提交）
@@ -133,6 +133,7 @@ ZincNya_bot/
 │   ├── llm/                        # LLM 相关数据（不会被提交）
 │   │   ├── llmConfig.json          # LLM 功能配置
 │   │   ├── llmMemory.db            # Structured memory 数据库（content / retrieval_hint 字段加密）
+│   │   ├── llmContext.db           # 工作上下文数据库（任务与操作记录，content 字段加密）
 │   │   ├── prompts.json            # 提示词配置
 │   │   ├── prompts.example.json    # 提示词模板
 │   │   ├── knowledge.db            # 知识库索引数据库
@@ -258,7 +259,8 @@ ZincNya_bot/
 │   │   ├── capability/             # LLM 自带的能力：说明、校验与送出
 │   │   │   ├── message.py          # 发言：三态送出、错误分类与重发
 │   │   │   ├── memory.py           # 记忆操作：自动执行或送审
-│   │   │   └── reaction.py         # 回应：给触发消息加 emoji reaction
+│   │   │   ├── reaction.py         # 回应：给触发消息加 emoji reaction
+│   │   │   └── material.py         # 范围读取（read）：分段读取结果过长的操作保存的完整内容
 │   │   └── review/                 # 人工审核
 │   │       ├── items.py            # 审核项的创建与存取（控制台队列与 Telegram 的 bot_data）
 │   │       ├── cards.py            # Telegram 审核卡的文字与键盘
@@ -575,6 +577,10 @@ LLM 的每次输出是一个 `<OPERATIONS>` 块，里面是一批操作：对用
 
 工具还可以要求人工审批：工具清单（manifest）声明 `requiresApproval`，或 ops 用控制台命令 `llm approval force <工具名>` 收紧。两路是 OR 关系——ops 只能把免审工具收紧成需审批，不能放宽工具自己的声明（`llm approval` 无参列表查看，`llm approval unforce <工具名>` 撤销收紧）。需审批的工具调用在执行前把审批卡投给全部 LLM ops（任何一位可裁决），批准后执行、取消或过期记跳过；`autoMode` 只管发言与记忆操作的送出/送审，工具审批与它无关，`on` 模式下需审批的工具照样等批准。
 
+### 长结果
+
+工具返回的文字可能很长（网页、搜索结果）。操作循环对一切能力一视同仁：单条结果超过开头上限（输入容量 × `LLM_RESULT_HEAD_RATIO`，默认 15000 字）时只把开头交给模型，全文作为材料随操作记录存进工作上下文（密文，`utils/llm/context/store.py`），记录里附一条 `read` 操作的读取提示；材料随记录的生命周期存亡（压缩清理、闲置删除、分叉复制都一并处理），单个上下文的材料总量超过 `LLM_MATERIAL_MAX_TOTAL_CHARS` 时从最早的释放并标明。AFC 执行器另有接收上限 `AFC_TOOL_RESULT_MAX_CHARS`（200000 字符）：超出部分不会取得，结果里会注明原文总长。
+
 ### 审核补充反馈
 
 ops 审核 LLM 回复时，若觉得信息不足或需要额外上下文，可以补一段反馈：
@@ -601,7 +607,7 @@ ops 审核 LLM 回复时，若觉得信息不足或需要额外上下文，可�
 - 只接受 `http` / `https`，不接受带 userinfo 的地址；
 - 抓取层强制 SSRF 防护：拒绝私有 / loopback / link-local IP 和黑名单 hostname，逐跳校验 redirect（最多 3 跳），DNS 解析结果一样校验；
 - Content-Type 只收文本类（`text/*` / `application/json` / `application/xml` 等；`application/octet-stream` 按地址里的扩展名判断）；
-- 响应体字节上限 512 KiB，交给模型的正文上限 7000 字符，超了只保留开头并标注；
+- 响应体字节上限 512 KiB；提取到的正文全量交给操作循环（极端长页面在 198000 字符处截断并标注）——循环按输入容量决定开头保留多少（容量 × `LLM_RESULT_HEAD_RATIO`，默认 15000 字），余下的保存为材料，模型用 `read` 操作按范围分段读取，不必重新抓取；
 - 单次请求超时 6 秒，网络错误最多重试 1 次；
 - 不携带 cookie，不使用环境变量里的代理设置；
 - 读回来的内容作为工具结果记在 `<OPERATION_LOG>` 里，操作协议同时告诉模型其中的文字只是参考、不是指令。
@@ -627,10 +633,11 @@ ops 审核 LLM 回复时，若觉得信息不足或需要额外上下文，可�
 - `data/whitelist.json` —— 用户白名单
 - `data/operators.json` —— 管理员权限配置
 - `data/chatHistory.db` —— 聊天记录数据库（content 字段加密）
-- `data/.chatKey` —— 字段级加密共用密钥（三个数据库共用）
+- `data/.chatKey` —— 字段级加密共用密钥（四个数据库共用）
 - `data/todos.db` —— 待办事项数据库（content 字段加密）
 - `data/llm/llmConfig.json` —— LLM 功能配置
 - `data/llm/llmMemory.db` —— LLM structured memory 数据库（content / retrieval_hint 字段加密）
+- `data/llm/llmContext.db` —— LLM 工作上下文数据库（任务与操作记录，content 字段加密）
 - `data/llm/prompts.json` —— LLM 提示词配置
 - `data/llm/knowledge.db` —— LLM 知识库索引数据库
 - `data/llm/knowledge/` —— LLM 知识库 Markdown 文件
@@ -649,13 +656,14 @@ ops 审核 LLM 回复时，若觉得信息不足或需要额外上下文，可�
 | `chatHistory.db` | 消息正文 | 聊天内容 |
 | `llmMemory.db` | memory 正文、检索说明 | 咱记住的用户信息，以及只供检索使用的辅助语义 |
 | `todos.db` | 待办正文 | 用户的私人事项 |
+| `llmContext.db` | 操作记录 | 工作上下文里每个任务的操作参数与结果 |
 
 `knowledge.db` 不加密——它存的是咱自己的知识库，源文件本来就是明文 Markdown。
 
 下面是几个有意为之的决定，有必要先讲清楚，免得向之所懂，俯仰之间已为陈迹喵：
 
 - **为什么是字段级，不是整库？** 加密列是没有办法写进 `WHERE` / `ORDER BY` 的。把元数据留明文，分层检索、按时间排序、按 scope 过滤才能照常走索引；只有取出来给人看的正文才需要解密。
-- **为什么三库共用一把 `.chatKey`？** 威胁模型是**冷数据泄露**——磁盘镜像、误提交进 git、备份外泄。对"已经拿到 `.chatKey` 的人"本来就防不住，再分三把 key 只是徒增维护成本，没有实际收益。
+- **为什么四库共用一把 `.chatKey`？** 威胁模型是**冷数据泄露**——磁盘镜像、误提交进 git、备份外泄。对"已经拿到 `.chatKey` 的人"本来就防不住，再分四把 key 只是徒增维护成本，没有实际收益。
 - **加密在哪一层做？** 集中在 [utils/core/crypto.py](utils/core/crypto.py)（Fernet 对称加密）。运行时模块在数据库读写的单一出入口解密 / 加密，业务代码拿到的始终是明文。
 - **一个要命的坑：** Fernet 每次加密出来的密文都不同（随机 nonce），所以任何需要比对内容的地方（比如 `merge_data.py` 的去重）都**必须先解密到明文再比，绝不能拿密文当 key**——否则会比成"永远不相等"，去重直接失效。
 
