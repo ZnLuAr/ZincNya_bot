@@ -26,7 +26,7 @@ from config import LLM_REVIEW_FEEDBACK_MAX_LENGTH
 from utils.llm import task as taskModule
 from utils.llm.capability.reaction import REACTION_CAPABILITY_NAME
 from utils.llm.client import ModelInput
-from utils.llm.memory.action import MemoryAction, MemoryActionContext
+from utils.llm.memory.action import MemoryAction, MemoryActionContext, MemoryActionResult
 from utils.llm.memory.types import MemoryTurn
 from utils.llm.models import MessageInput, MessageOrigin, TaskRequest
 from utils.llm.operation.types import (
@@ -447,7 +447,9 @@ class TestReviewSend:
         with (
             patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None) as mockSend,
             patch(
-                "utils.llm.review.actions.executeAction", new_callable=AsyncMock, return_value=True,
+                "utils.llm.review.actions.executeAction",
+                new_callable=AsyncMock,
+                return_value=MemoryActionResult(success=True),
             ) as mockExecute,
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
         ):
@@ -740,7 +742,7 @@ async def test_failedMemoryApprovalRefreshesTargetSnapshot():
         patch(
             "utils.llm.review.actions.executeAction",
             new_callable=AsyncMock,
-            return_value=False,
+            return_value=MemoryActionResult(success=False),
         ),
         patch(
             "utils.llm.review.actions.buildMemoryActionReviewPayload",
@@ -754,6 +756,29 @@ async def test_failedMemoryApprovalRefreshesTargetSnapshot():
     assert success is False
     assert item["action"] == refreshed
     mockBuild.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_successfulAddApprovalLogsCreatedRecordID():
+    """add 的记录 ID 只在执行结果里：批准成功的日志记实际写入的 ID。"""
+    item = {
+        "kind": "memory",
+        "action": {"action": "add", "scopeType": "user", "scopeID": "42", "content": "新事实"},
+    }
+    fields = {"action": "add", "scopeType": "user", "scopeID": "42", "memoryID": 123, "content": "新事实"}
+
+    with (
+        patch(
+            "utils.llm.review.actions.executeAction",
+            new_callable=AsyncMock,
+            return_value=MemoryActionResult(True, fields),
+        ),
+        patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
+    ):
+        success = await _approveMemoryReview(item)
+
+    assert success is True
+    assert "id=#123" in mockLog.await_args.args[2]
 
 
 class TestRefreshMemoryReviewItem:

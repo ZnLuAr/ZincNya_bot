@@ -231,7 +231,25 @@ class TestConsoleReviewItems:
             "opsID": "123",
             "userID": "42",
             "displayBlocks": None,
+            "forkOf": None,
+            "sourceTaskID": "",
+            "sourceOperationIndex": 0,
         }
+
+    def test_add_memory_review_item_keeps_task_locating(self, reviewQueue):
+        """任务定位随审核项保存：批准后的结果卡靠它还原任务 UUID 与分叉来源。"""
+        action = {"action": "add", "content": "事实"}
+        forkOf = {"taskID": "t1", "contextID": "c1", "operationIndex": 2, "modelCall": 3}
+
+        addMemoryReviewItem(
+            action=action, chatID="456", originalMsg="触发消息", opsID="123", userID=42,
+            forkOf=forkOf, sourceTaskID="t0", sourceOperationIndex=4,
+        )
+
+        item = reviewQueue.get_nowait()
+        assert item["forkOf"] == forkOf
+        assert item["sourceTaskID"] == "t0"
+        assert item["sourceOperationIndex"] == 4
 
 
 
@@ -399,7 +417,8 @@ class TestPutMemoryReview:
         before = time.time()
         key = putMemoryReview(
             botData, chatID=456, reviewMsgID=322, action=action, originalMsg="触发消息",
-            opsID=123, userID=42, displayBlocks=blocks,
+            opsID=123, userID=42, displayBlocks=blocks, forkOf={"taskID": "t1"},
+            sourceTaskID="t0", sourceOperationIndex=4,
         )
         after = time.time()
 
@@ -416,6 +435,9 @@ class TestPutMemoryReview:
             "opsID": 123,
             "userID": 42,
             "displayBlocks": blocks,
+            "forkOf": {"taskID": "t1"},
+            "sourceTaskID": "t0",
+            "sourceOperationIndex": 4,
         }
         assert botData[key]["action"] is action
 

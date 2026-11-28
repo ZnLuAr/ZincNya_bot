@@ -31,8 +31,8 @@ from utils.llm.models import DisplayBlocks, TaskRequest
 from utils.llm.operation.types import (
     Capability, Operation, OperationResult, OperationStatus, TaskInfo,
 )
-from utils.llm.review.cards import buildForkSourceLine, buildProgressLine, renderMemoryReviewCard
-from utils.llm.review.items import addMemoryReviewItem, putMemoryReview
+from utils.llm.review.cards import buildItemMetaLines, renderMemoryReviewCard
+from utils.llm.review.items import addMemoryReviewItem, makeForkRef, putMemoryReview
 
 
 MEMORY_CAPABILITY_NAME = "memory_action"
@@ -127,7 +127,6 @@ def makeSubmittingMemoryCapability(
 
     async def _submit(action, operation, task) -> OperationResult:
         origin = request.origin
-        progressLine = buildProgressLine(task.taskID, operation.modelCall, operation.index)
         return await submitMemoryAction(
             action,
             bot=bot,
@@ -139,8 +138,9 @@ def makeSubmittingMemoryCapability(
             originalMsg=request.displayOriginalMsg,
             displayBlocks=request.displayBlocks,
             respectAutoApprove=respectAutoApprove,
-            progressLine=progressLine,
-            sourceLine=buildForkSourceLine(task.sourceTaskID, task.sourceOperationIndex),
+            forkOf=makeForkRef(task, operation),
+            sourceTaskID=task.sourceTaskID,
+            sourceOperationIndex=task.sourceOperationIndex,
         )
 
     return makeMemoryCapability(_submit)
@@ -174,8 +174,9 @@ async def submitMemoryAction(
     originalMsg: str,
     displayBlocks: DisplayBlocks | None = None,
     respectAutoApprove: bool = True,
-    progressLine: str = "",
-    sourceLine: str = "",
+    forkOf: dict | None = None,
+    sourceTaskID: str = "",
+    sourceOperationIndex: int = 0,
 ) -> OperationResult:
     """
     处理一个校验通过的记忆操作：自动批准并执行，或交给第一位 ops 审核。
@@ -190,18 +191,20 @@ async def submitMemoryAction(
             - True（首次生成）：读 memoryAutoApprove；开启时仅直接执行普通 global
               contextual action，其余 action 进入审核
             - False（审核重试）：不读——重试产生的操作要 ops 看过新回复才能定夺
-        progressLine: 审核卡的任务进度行（buildProgressLine 的产出）
-        sourceLine: 审核卡的分叉来源行（buildForkSourceLine 的产出；非分叉任务为空串）
+        forkOf: 产生该操作的任务定位（makeForkRef 的产出）；随审核项保存，
+            待审卡与结果卡的任务进度行都从它还原
+        sourceTaskID / sourceOperationIndex: 分叉重试时原任务的定位，非分叉任务留默认
     """
     if respectAutoApprove and getMemoryAutoApprove() and not await requiresHumanReview(action):
         # 自动批准是有意收窄的生产策略：模型目前几乎总把记忆写入 global，
         # 因而普通 global contextual 可以减少审核延迟；chat/user 与 pinned
         # 仍必须让 operator 看见并确认。executeAction 内还有同一策略的末端门禁。
-        success = await executeAction(
+        result = await executeAction(
             action,
             humanApproved=False,
             actionContext=MemoryActionContext(chatID=chatID, userID=userID),
         )
+        success = result.success
         status = "成功" if success else "失败"
         await logAction(
             "System", f"LLM 记忆操作自动执行 ({status})",
@@ -228,6 +231,11 @@ async def submitMemoryAction(
 
     opsID = opsList[0]
     actDict = await buildMemoryActionReviewPayload(action)
+    taskRef = {
+        "forkOf": forkOf,
+        "sourceTaskID": sourceTaskID,
+        "sourceOperationIndex": sourceOperationIndex,
+    }
     if autoMode == "console":
         addMemoryReviewItem(
             action=actDict,
@@ -235,8 +243,10 @@ async def submitMemoryAction(
             originalMsg=originalMsg,
             opsID=str(opsID),
             userID=userID,
+            **taskRef,
         )
     else:
+        progressLine, sourceLine = buildItemMetaLines(taskRef)
         await _sendMemoryReviewCard(
             actDict,
             bot=bot,
@@ -248,6 +258,7 @@ async def submitMemoryAction(
             displayBlocks=displayBlocks,
             progressLine=progressLine,
             sourceLine=sourceLine,
+            **taskRef,
         )
     return OperationResult(
         status=OperationStatus.SUBMITTED,
@@ -267,6 +278,9 @@ async def _sendMemoryReviewCard(
     displayBlocks: DisplayBlocks | None,
     progressLine: str = "",
     sourceLine: str = "",
+    forkOf: dict | None = None,
+    sourceTaskID: str = "",
+    sourceOperationIndex: int = 0,
 ) -> None:
     """给一位 ops 发记忆操作审核卡（带 inline keyboard），并把审核项存进 bot_data。"""
     text, markup = renderMemoryReviewCard(
@@ -284,4 +298,7 @@ async def _sendMemoryReviewCard(
         opsID=opsID,
         userID=userID,
         displayBlocks=displayBlocks,
+        forkOf=forkOf,
+        sourceTaskID=sourceTaskID,
+        sourceOperationIndex=sourceOperationIndex,
     )

@@ -1,6 +1,6 @@
 # LLM Memory 系统文档
 
-> 最后更新：2026-11-12
+> 最后更新：2026-11-27
 > 
 > 我的记忆已经大于我的力量了……！（雾
 > 模型要是能有 1B 上下文的话……就可以力大砖飞不用搞这么复杂了……💦
@@ -495,7 +495,7 @@ Memory 检索分两种模式：**Legacy**（默认，按 priority 配额）和 *
 
 所有操作进入审核队列：
 - **控制台模式：** `/llm review` 进入交互式审核界面
-- **Telegram 模式：** Bot 发送审核卡，ops 点击按钮或用 `:edit` 编辑
+- **Telegram 模式：** Bot 发送审核卡，ops 点击按钮或用 `:edit` 编辑；批准成功后卡片改写为结果卡，展示实际生效（删除操作则是删除前）的记忆状态
 
 审核队列在 `StateManager` 的进程内存里（`state.py:getReviewQueue()`），Bot 重启后清空。审核条目 TTL 24 小时（`LLM_REVIEW_TTL_SECONDS`），过期自动移除。
 
@@ -521,7 +521,10 @@ Memory 检索分两种模式：**Legacy**（默认，按 priority 配额）和 *
 2. **字段验证：** `priority` 必须 0-3，`mode` 必须 `contextual`/`pinned`
 3. **Update/Delete 前置检查：** 目标记忆必须存在且未被保护
 4. **数据库事务：** 写入成功后通知 Runtime 更新索引（Hybrid 模式时）
-5. **日志记录：** 操作结果写入系统日志
+5. **读回记录：** add / update 写入后按 ID 读回生效的记录，delete 保留删除前的目标快照
+6. **日志记录：** 操作结果写入系统日志
+
+执行结果不是单纯的 bool：`executeAction` 交回 `MemoryActionResult`，`success` 说明是否生效，`fields` 是上一步读回的记录状态（写入成功但读不回记录时为 `None`，`success` 仍是 `True`——写入已经生效，不能报成失败）。Telegram 结果卡展示的就是这份 `fields`。
 
 ### Hint 失效规则
 
@@ -685,27 +688,33 @@ success = await deleteMemory(memoryID)
 ### 记忆操作审核
 
 ```python
-from utils.llm.memory.action import executeAction, validateAction
-from utils.llm.memory.types import MemoryAction, MemoryActionContext
+from utils.llm.memory.action import (
+    MemoryAction,
+    MemoryActionContext,
+    MemoryActionResult,
+    executeAction,
+    validateAction,
+)
 
 action = MemoryAction(
     action="add",
     scopeType="global",
-    scopeID=None,
+    scopeID="global",
     content="Bot 的由 Python 写就",
     tags=["技术栈"],
     priority=2,
     mode="contextual",
-    source="inferred",
 )
 
 context = MemoryActionContext(chatID=-1001234567890, userID=123456789)
 
-# 验证（不执行）
-isValid, reason = await validateAction(action, context=context)
+# 验证（不执行）：通过返回 None，否则返回给模型看的原因
+error = await validateAction(action, actionContext=context)
 
-# 执行（已审核通过）
-success = await executeAction(action, humanApproved=True, actionContext=context)
+# 执行（已审核通过）；fields 是读回的记录，键名沿用审核项里 action 的字段
+result: MemoryActionResult = await executeAction(action, humanApproved=True, actionContext=context)
+if result.success and result.fields:
+    print(result.fields["memoryID"], result.fields["content"])
 ```
 
 ---

@@ -189,18 +189,21 @@ async def _approveMemoryReview(item: dict) -> bool:
         chatID=item.get("chatID"),
         userID=item.get("userID"),
     )
-    success = await executeAction(
+    result = await executeAction(
         action,
         humanApproved=True,
         expectedState=actionData.get("targetState"),
         actionContext=actionContext,
     )
+    success = result.success
     if not success:
         await refreshMemoryReviewItem(item)
     status = "成功" if success else "失败"
     detail = f"scope={action.scopeType}:{action.scopeID}"
-    if action.memoryID is not None:
-        detail += f", id=#{action.memoryID}"
+    # add 的记录 ID 只在执行结果里
+    memoryID = result.fields["memoryID"] if result.fields else action.memoryID
+    if memoryID is not None:
+        detail += f", id=#{memoryID}"
     await logAction(
         "System", f"LLM 审核：记忆操作 {action.action} {status}",
         detail,

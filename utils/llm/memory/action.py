@@ -7,7 +7,7 @@ LLM 自主记忆操作：
     - 执行对应的 memory 数据库操作
 
 操作从模型输出里怎么取出来不在这里：记忆操作是操作循环的一种能力，
-见 utils/llm/operation/builtin.py。
+见 utils/llm/capability/memory.py。
 """
 
 import asyncio
@@ -144,6 +144,25 @@ class MemoryAction:
             retrievalHint=data.get("retrievalHint"),
             reason=data.get("reason", ""),
         )
+
+
+@dataclass(frozen=True)
+class MemoryActionResult:
+    """
+    `executeAction` 的结果：是否生效，以及生效（删除操作则是删除前）的记录状态。
+
+    `fields` 用审核项 action 的键，供审核结果卡直接展示。add / update 在写入
+    后读回记录，update 只提交部分字段时这里就是合并后的完整状态；delete
+    带出删除前的目标快照。写入成功但读回失败时 `fields` 为 None：写入已经
+    生效，不能报成失败。
+    """
+
+    success: bool
+    fields: Optional[dict] = None
+
+
+# 失败路径共用的结果：失败不附带记录状态
+_FAILED = MemoryActionResult(success=False)
 
 
 
@@ -456,13 +475,43 @@ async def requiresHumanReview(
 
 
 
+def _fieldsFromRecord(action: MemoryAction, memory: dict) -> dict:
+    """把数据库记录整理成审核项 action 的键；范围取记录上的值，不取提交值。"""
+    return {
+        "action": action.action,
+        "scopeType": memory["scope_type"],
+        "scopeID": memory["scope_id"],
+        "memoryID": memory["id"],
+        "content": memory["content"],
+        "tags": list(memory["tags"]),
+        "priority": memory["priority"],
+        "mode": memory["mode"],
+        "retrievalHint": memory["retrievalHint"] or "",
+    }
+
+
+async def _readBackFields(action: MemoryAction, memoryID: int) -> Optional[dict]:
+    """写入后读回生效记录；读不到时返回 None（写入已经成功，只影响展示）。"""
+    memory = await getMemoryByID(memoryID)
+    if memory is None:
+        await logSystemEvent(
+            "LLM memory 生效状态读取失败",
+            f"action={action.action}, id={memoryID}",
+            LogLevel.WARNING,
+        )
+        return None
+    return _fieldsFromRecord(action, memory)
+
+
+
+
 async def executeAction(
     action: MemoryAction,
     *,
     humanApproved: bool = False,
     expectedState: Optional[str] = None,
     actionContext: MemoryActionContext | None = None,
-) -> bool:
+) -> MemoryActionResult:
     """校验并执行模型申请的 memory 操作。
 
     非 global contextual 或涉及 pinned 的操作只接受 `humanApproved=True`；
@@ -481,7 +530,7 @@ async def executeAction(
             f"action={action.action}, reason=validation",
             LogLevel.WARNING,
         )
-        return False
+        return _FAILED
 
     if action.action == "add":
         # validateAction 已检查过 scope；在真正写入前保留同一授权上下文，
@@ -494,7 +543,7 @@ async def executeAction(
                 "action=add, reason=humanApprovalRequired",
                 LogLevel.WARNING,
             )
-            return False
+            return _FAILED
         memoryID = await addMemory(
             action.scopeType,
             _normalizeScopeID(action.scopeType, action.scopeID),
@@ -505,11 +554,13 @@ async def executeAction(
             mode=action.mode or MEMORY_MODE_CONTEXTUAL,
             retrievalHint=action.retrievalHint,
         )
-        return memoryID is not None
+        if memoryID is None:
+            return _FAILED
+        return MemoryActionResult(True, await _readBackFields(action, memoryID))
 
     target = await getMemoryByID(action.memoryID) if action.memoryID is not None else None
     if target is None:
-        return False
+        return _FAILED
 
     protected = await requiresHumanReview(action, target)
     if protected and not humanApproved:
@@ -518,14 +569,14 @@ async def executeAction(
             f"action={action.action}, id={action.memoryID}, reason=humanApprovalRequired",
             LogLevel.WARNING,
         )
-        return False
+        return _FAILED
     if humanApproved and expectedState is None:
         await logSystemEvent(
             "LLM memory 审核状态缺失",
             f"action={action.action}, id={action.memoryID}",
             LogLevel.WARNING,
         )
-        return False
+        return _FAILED
 
     # 允许执行的 global contextual inferred memory 仍使用同一状态快照，
     # 防止模型生成到自动执行/人工批准之间发生静默覆盖；chat/user 和
@@ -538,7 +589,7 @@ async def executeAction(
     )
 
     if action.action == "update" and action.memoryID is not None:
-        return await updateMemory(
+        if not await updateMemory(
             action.memoryID,
             content=action.content,
             tags=action.tags,
@@ -546,12 +597,16 @@ async def executeAction(
             mode=action.mode,
             retrievalHint=action.retrievalHint,
             guard=guard,
-        )
+        ):
+            return _FAILED
+        return MemoryActionResult(True, await _readBackFields(action, action.memoryID))
 
     if action.action == "delete" and action.memoryID is not None:
-        return await deleteMemory(action.memoryID, guard=guard)
+        if not await deleteMemory(action.memoryID, guard=guard):
+            return _FAILED
+        return MemoryActionResult(True, _fieldsFromRecord(action, target))
 
-    return False
+    return _FAILED
 
 
 

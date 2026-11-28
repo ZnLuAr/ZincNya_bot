@@ -29,7 +29,7 @@ from utils.llm.capability.memory import (
     submitMemoryAction,
 )
 from utils.llm.capability.message import makeMessageCapability
-from utils.llm.memory.action import MemoryAction, MemoryActionContext, parseActionDict
+from utils.llm.memory.action import MemoryAction, MemoryActionContext, MemoryActionResult, parseActionDict
 from utils.llm.models import DisplayBlocks, MessageInput, MessageOrigin, TaskRequest
 from utils.llm.operation.loop import runTask
 from utils.llm.operation.types import (
@@ -87,7 +87,7 @@ def submitEnv(monkeypatch):
     """
     env = SimpleNamespace(
         autoApprove=MagicMock(return_value=False),
-        execute=AsyncMock(return_value=True),
+        execute=AsyncMock(return_value=MemoryActionResult(success=True)),
         logAction=AsyncMock(),
         logSystemEvent=AsyncMock(),
     )
@@ -659,10 +659,11 @@ async def test_submittingMemoryCapabilityHandsRequestToSubmitMemoryAction(monkey
     kwargs = dict(submit.await_args.kwargs)
     # 首次生成要读自动批准开关
     assert kwargs.pop("respectAutoApprove", True) is True
-    # 任务进度行取自执行时的任务与操作，而不是构造时的请求
-    assert kwargs.pop("progressLine") == "任务 t1\n模型调用 1/16 次 · 操作 #1"
-    # 非分叉任务的来源行为空；分叉重试构造的能力带上来源任务
-    assert kwargs.pop("sourceLine") == ""
+    # 任务定位取自执行时的任务与操作，而不是构造时的请求；待审卡与结果卡的任务行都从它还原
+    assert kwargs.pop("forkOf") == {"taskID": "t1", "contextID": "", "operationIndex": 1, "modelCall": 1}
+    # 非分叉任务没有来源；分叉重试构造的能力带上来源任务
+    assert kwargs.pop("sourceTaskID") == ""
+    assert kwargs.pop("sourceOperationIndex") == 0
     assert kwargs == {
         "bot": bot,
         "botData": botData,
@@ -704,6 +705,28 @@ async def test_submittingMemoryCapabilityReviewCardGoesToFirstOps():
     assert (entry["action"]["action"], entry["action"]["scopeType"], entry["action"]["content"]) == (
         "add", "global", "喜欢乌龙茶",
     )
+    assert entry["forkOf"] == {"taskID": "t1", "contextID": "", "operationIndex": 1, "modelCall": 1}
+    assert (entry["sourceTaskID"], entry["sourceOperationIndex"]) == ("", 0)
+
+
+async def test_submittingMemoryCapabilityOfForkedTaskMarksSource():
+    """分叉重试产生的记忆操作：待审卡标明来源任务与分叉操作，审核项也存下来。"""
+    request = _request()
+    bot = _cardBot(601)
+    botData = {}
+    capability = makeSubmittingMemoryCapability(
+        request, bot=bot, botData=botData, autoMode="off", opsList=["111"],
+    )
+
+    result = await capability.handle(
+        _memoryOperation(content="喜欢乌龙茶"),
+        _task(sourceTaskID="t0", sourceOperationIndex=4),
+    )
+
+    assert result == _SUBMITTED_RESULT
+    assert "分叉自 任务 t0 · 操作 #4" in bot.send_message.await_args.kwargs["text"]
+    entry = botData[memoryReviewKey(100, 601)]
+    assert (entry["sourceTaskID"], entry["sourceOperationIndex"]) == ("t0", 4)
 
 
 
@@ -750,7 +773,7 @@ class TestSubmitMemoryAction:
     async def test_autoapprove_failure_falls_back_to_review(self, submitEnv, buildPayload):
         """自动执行失败：操作落入人工审核，记已送审"""
         submitEnv.autoApprove.return_value = True
-        submitEnv.execute.return_value = False
+        submitEnv.execute.return_value = MemoryActionResult(success=False)
         buildPayload.return_value = {"action": "add", "content": "待重试"}
         bot = _cardBot(601)
         botData = {}
@@ -768,7 +791,7 @@ class TestSubmitMemoryAction:
     async def test_autoapprove_failure_without_reviewer_is_dropped(self, submitEnv):
         """自动执行失败且没有审核人：记失败，并留下告警"""
         submitEnv.autoApprove.return_value = True
-        submitEnv.execute.return_value = False
+        submitEnv.execute.return_value = MemoryActionResult(success=False)
 
         result = await _submit(_globalAdd(), opsList=[])
 
@@ -877,13 +900,16 @@ class TestSubmitMemoryAction:
         )
 
         assert result == _SUBMITTED_RESULT
-        # 控制台队列只用 originalMsg，不带展示块
+        # 控制台队列只用 originalMsg，不带展示块；任务定位随审核项保存
         mockAdd.assert_called_once_with(
             action={"action": "add", "content": "X"},
             chatID="99",
             originalMsg="触发消息",
             opsID="42",
             userID=7,
+            forkOf=None,
+            sourceTaskID="",
+            sourceOperationIndex=0,
         )
         bot.send_message.assert_not_awaited()
         assert botData == {}
@@ -936,6 +962,9 @@ class TestSubmitMemoryAction:
             "opsID": 111,
             "userID": 7,
             "displayBlocks": blocks,
+            "forkOf": None,
+            "sourceTaskID": "",
+            "sourceOperationIndex": 0,
         }
         assert botData[key]["action"] is payload
         assert botData[editIndexKey(601)] == key

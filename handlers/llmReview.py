@@ -46,8 +46,10 @@ from utils.llm.review.approval import (
 )
 from utils.llm.review.cards import (
     buildForkSourceLine,
+    buildItemMetaLines,
     buildProgressLine,
     formatForkOutcome,
+    formatMemoryResultText,
     formatReviewText,
     renderMemoryReviewCard,
     renderOriginalMsgBlock,
@@ -77,8 +79,7 @@ from utils.telegramHelpers import escapeHtml, safeEditMessage, sendLLMReply
 _TG_MAX_LEN = TG_MESSAGE_MAX_LEN  # Telegram 消息上限（平台硬约束，复用 config）
 _REPLY_PREVIEW_LEN = 1800  # send 回显中 reply 预览长度（与卡片同量级）
 
-# 结果回显 / 日志的截断长度（按显示需要设定，非业务阈值）
-_RESULT_CONTENT_LEN = 300  # 批准结果回显中 content 的截断长度
+# 日志的截断长度（按显示需要设定，非业务阈值）
 _LOG_LEN = 100  # 日志中截断展示的字符数
 
 
@@ -122,9 +123,11 @@ async def handleEditReply(message, context: ContextTypes.DEFAULT_TYPE) -> bool:
             context.bot_data[reviewKey]["action"]["content"] = newText
             # hint 是从原正文派生的检索元数据；人工改写正文后旧 hint 不再可信。
             context.bot_data[reviewKey]["action"]["retrievalHint"] = ""
+            progressLine, forkSourceLine = buildItemMetaLines(reviewData)
             textEdit, markupEdit = renderMemoryReviewCard(
                 context.bot_data[reviewKey]["action"], reviewData["originalMsg"], chatIDEdit,
                 displayBlocks=reviewData.get("displayBlocks"),
+                progressLine=progressLine, forkSourceLine=forkSourceLine,
             )
         else:
             context.bot_data[reviewKey]["reply"] = newText
@@ -337,13 +340,14 @@ async def handleMemoryReviewCallback(update: Update, context: ContextTypes.DEFAU
             chatID=reviewData.get("chatID"),
             userID=reviewData.get("userID"),
         )
-        success = await executeAction(
+        result = await executeAction(
             memAction,
             humanApproved=True,
             expectedState=actionData.get("targetState"),
             actionContext=actionContext,
         )
-        if not success:
+        progressLine, forkSourceLine = buildItemMetaLines(reviewData)
+        if not result.success:
             refreshed = await refreshMemoryReviewItem(reviewData)
             warning = (
                 "目标状态已变化，需要核对当前内容后再次批准"
@@ -356,6 +360,7 @@ async def handleMemoryReviewCallback(update: Update, context: ContextTypes.DEFAU
                 chatID,
                 suffix=f"\n\n⚠️ {warning}",
                 displayBlocks=reviewData.get("displayBlocks"),
+                progressLine=progressLine, forkSourceLine=forkSourceLine,
             )
             await safeEditMessage(
                 query.message,
@@ -372,20 +377,22 @@ async def handleMemoryReviewCallback(update: Update, context: ContextTypes.DEFAU
             )
             return
 
-        resultText = (
-            "[记忆操作已批准 · 成功]\n\n"
-            f"<b>操作</b>：{escapeHtml(actionData.get('action', '?').upper())}\n"
-            f"<b>范围</b>：{escapeHtml(actionData.get('scopeType', '?'))}:{escapeHtml(actionData.get('scopeID', 'global'))}\n"
-        )
-        await safeEditMessage(query.message, truncateCardText(resultText, _TG_MAX_LEN), parse_mode="HTML")
-
+        # 写入已经生效：先摘掉审核项再改写卡片，改写失败时也不留一张还能再点的
+        # 批准按钮（再点一次 add 会重复写入）。
         deleteReviewEntry(context.bot_data, key)
+        memoryID = result.fields["memoryID"] if result.fields else actionData.get("memoryID")
         await logAction(
             "System",
             "LLM 记忆操作审核通过 (成功)",
-            f"action={actionData.get('action')}, scope={actionData.get('scopeType')}:{actionData.get('scopeID', '')}, id={actionData.get('memoryID')}",
+            f"action={actionData.get('action')}, scope={actionData.get('scopeType')}:{actionData.get('scopeID', '')}, id={memoryID}",
             LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
         )
+        resultText = formatMemoryResultText(
+            result.fields, actionData, reviewData["originalMsg"],
+            displayBlocks=reviewData.get("displayBlocks"),
+            progressLine=progressLine, forkSourceLine=forkSourceLine,
+        )
+        await safeEditMessage(query.message, truncateCardText(resultText, _TG_MAX_LEN), parse_mode="HTML")
 
     elif action == "cancel":
         await safeEditMessage(query.message, "[记忆操作已取消]", parse_mode="HTML")

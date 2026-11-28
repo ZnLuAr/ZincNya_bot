@@ -28,6 +28,9 @@ _REPLY_PREVIEW_LEN = 1800  # 审核卡片 reply 预览长度（正文 + 框架�
 _FORK_SHORT_ID_LEN = 8  # 分叉重试回执中新任务 ID 的短码长度（与状态卡一致）
 _TOOL_ARGS_LEN = 500  # 工具审批卡中参数预览的截断长度（与记忆卡 content 同量级）
 
+# 记忆结果卡读回失败时的降级说明
+_RESULT_FALLBACK_NOTE = "（生效后的状态读取失败，以上为提交内容）"
+
 # 任务终态到分叉重试回执的短语（键为 TaskStatus.value）
 _TASK_OUTCOME_LABELS = {
     "completed": "已完成",
@@ -100,6 +103,22 @@ def buildForkSourceLine(sourceTaskID: str, sourceOperationIndex: int) -> str:
     if not sourceTaskID:
         return ""
     return f"分叉自 任务 {sourceTaskID} · 操作 #{sourceOperationIndex}"
+
+
+def buildItemMetaLines(item: dict) -> tuple[str, str]:
+    """从审核项保存的任务定位还原（进度行, 来源行）同一张卡的各次改写共用。
+
+    forkOf 由 makeForkRef 产出；
+    定位键缺失（升级前发出的旧条目）时返回两个空串，此时卡片只是没有任务行。
+    """
+    forkOf = item.get("forkOf")
+    progressLine = ""
+    if forkOf:
+        progressLine = buildProgressLine(forkOf["taskID"], forkOf["modelCall"], forkOf["operationIndex"])
+    return (
+        progressLine,
+        buildForkSourceLine(item.get("sourceTaskID") or "", item.get("sourceOperationIndex") or 0),
+    )
 
 
 def formatForkOutcome(outcome) -> str:
@@ -246,12 +265,67 @@ def renderMemoryReviewCard(
     构造记忆审核卡片 (text, markup)。
     memory 审核不支持 :fb（handleFeedbackRetry 拒绝 llm_memreview_），故提示只有 :edit。
     displayBlocks 透传 formatMemoryReviewText（结构化展示，None 走退化路径）。
-    progressLine 透传 formatMemoryReviewText（任务进度行，旧卡更新路径不传）。
+    progressLine 透传 formatMemoryReviewText（任务进度行，buildItemMetaLines 的产出；
+    初发、:edit 重渲染与冲突刷新都传，旧条目没有定位时为空）。
     forkSourceLine 透传 formatMemoryReviewText（分叉来源行，非分叉任务不传）。
     """
     text = formatMemoryReviewText(action, originalMsg, displayBlocks, progressLine, forkSourceLine) + suffix
 
     return truncateCardText(text, TG_MESSAGE_MAX_LEN), buildMemoryReviewKeyboard(chatID)
+
+
+def formatMemoryResultText(
+    fields: dict | None, action: dict, originalMsg: str, displayBlocks: DisplayBlocks | None = None,
+    progressLine: str = "", forkSourceLine: str = "",
+) -> str:
+    """
+    构造记忆操作批准后的结果卡 HTML：生效（删除操作则是删除前）的记录状态 + 触发消息 blockquote。
+
+    fields 是执行结果带出的记录状态（MemoryActionResult.fields，键同 action）；
+    None 表示写入成功但读不回记录，退回展示 action 的提交内容并注明降级。
+    与待审卡的区别：没有「当前 / 新」对比和理由，批准后只剩一种状态。字段行
+    在前、触发消息在最后，整体截断到 TG 上限时被截掉的只会是触发消息。
+    """
+    f = extractMemoryActionFields(action if fields is None else fields)
+    deleted = f["actionType"] == "delete"
+    outcome = "已删除" if deleted else "已生效"
+
+    lines = [f"[记忆操作已批准 · {outcome}]"]
+    metaParts = [part for part in (progressLine, forkSourceLine) if part]
+    if metaParts:
+        metaText = "\n".join(metaParts)
+        lines.append(f"<i>{escapeHtml(metaText)}</i>")
+    lines.append("")
+    lines.append(f"<b>操作</b>：{escapeHtml(f['actionType'].upper())}")
+    lines.append(f"<b>范围</b>：{escapeHtml(f['scopeType'])}:{escapeHtml(f['scopeID'] or 'global')}")
+    if f["memoryID"] is not None:
+        lines.append(f"<b>记忆 ID</b>：#{f['memoryID']}")
+    if f["content"]:
+        contentLabel = "已删除内容" if deleted else "生效内容"
+        lines.append(
+            f"<b>{contentLabel}</b>：{escapeHtml(truncateCardText(f['content'], _CARD_CONTENT_LEN))}"
+        )
+
+    # 读回的记录里空值也是事实（没有标签 / 没有检索说明），显式写 (无)；
+    # 降级到提交内容时只展示提交了的字段：update 不带的字段并不是空
+    fromRecord = fields is not None
+    tagsText = ", ".join(f["tags"])
+    if tagsText or fromRecord:
+        lines.append(f"<b>标签</b>：{escapeHtml(tagsText or '(无)')}")
+    if f["priority"] is not None:
+        lines.append(f"<b>优先级</b>：{f['priority']}")
+    mode = f["mode"] if f["mode"] is not None else f["originalMode"]
+    if mode is not None:
+        lines.append(f"<b>模式</b>：{escapeHtml(mode)}")
+    if f["retrievalHint"] is not None or fromRecord:
+        lines.append(f"<b>检索说明</b>：{escapeHtml(f['retrievalHint'] or '(无)')}")
+    if not fromRecord:
+        lines.append(f"<i>{_RESULT_FALLBACK_NOTE}</i>")
+
+    lines.append("")
+    lines.append("<b>触发消息</b>")
+    lines.append(renderOriginalMsgBlock(originalMsg, displayBlocks))
+    return "\n".join(lines)
 
 
 

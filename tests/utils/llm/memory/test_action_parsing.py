@@ -14,6 +14,7 @@ from config import LLM_MEMORY_MAX_CONTENT_LEN, LLM_MEMORY_MAX_TAGS
 from utils.llm.memory.action import (
     MemoryAction,
     MemoryActionContext,
+    MemoryActionResult,
     executeAction,
     parseActionDict,
     validateAction,
@@ -30,6 +31,26 @@ def _addArgs(**overrides) -> dict:
     }
     args.update(overrides)
     return args
+
+
+def _memoryRecord(**overrides) -> dict:
+    """数据库读回的记忆记录（_rowToMemoryDict 的键），默认是一条 global inferred 记忆。"""
+    record = {
+        "id": 7,
+        "scope_type": "global",
+        "scope_id": "global",
+        "content": "旧内容",
+        "tags": ["旧标签"],
+        "enabled": True,
+        "priority": 1,
+        "source": "inferred",
+        "mode": "contextual",
+        "retrievalHint": "旧说明",
+        "created_at": None,
+        "updated_at": None,
+    }
+    record.update(overrides)
+    return record
 
 
 # ===========================================================================
@@ -276,10 +297,12 @@ async def test_nonGlobalScopeWithoutIdentityFailsClosed():
 
 
 @pytest.mark.asyncio
+@patch("utils.llm.memory.action.getMemoryByID", new_callable=AsyncMock)
 @patch("utils.llm.memory.action.addMemory", new_callable=AsyncMock)
-async def test_globalContextualAddKeepsProductAutoWritePolicy(mockAdd):
+async def test_globalContextualAddKeepsProductAutoWritePolicy(mockAdd, mockGet):
     """普通 global contextual 是明确的共享记忆自动写入例外。"""
     mockAdd.return_value = 123
+    mockGet.return_value = _memoryRecord(id=123)
     action = MemoryAction(
         action="add",
         scopeType="global",
@@ -288,8 +311,9 @@ async def test_globalContextualAddKeepsProductAutoWritePolicy(mockAdd):
         mode="contextual",
     )
 
-    assert await executeAction(action) is True
+    result = await executeAction(action)
 
+    assert result.success is True
     mockAdd.assert_awaited_once()
     assert mockAdd.await_args.args[:2] == ("global", "global")
 
@@ -307,10 +331,13 @@ async def test_privateContextualAddStillRequiresHumanApproval(mockAdd, mockLog):
         mode="contextual",
     )
 
-    assert await executeAction(
+    result = await executeAction(
         action,
         actionContext=MemoryActionContext(chatID="current-chat"),
-    ) is False
+    )
+
+    assert result.success is False
+    assert result.fields is None
 
     mockAdd.assert_not_awaited()
     assert any(
@@ -330,10 +357,12 @@ async def test_crossScopeExecuteIsRejectedBeforeWrite(mockAdd):
         content="不应写入",
     )
 
-    assert await executeAction(
+    result = await executeAction(
         action,
         actionContext=MemoryActionContext(chatID="current-chat"),
-    ) is False
+    )
+
+    assert result.success is False
 
     mockAdd.assert_not_awaited()
 
@@ -370,12 +399,13 @@ async def test_invalidTargetModeFailsClosed(targetMode):
         error = await validateAction(action)
         assert error is not None
         assert "mode 无效" in error
-        assert await executeAction(
+        result = await executeAction(
             action,
             humanApproved=True,
             expectedState="ignored",
-        ) is False
+        )
 
+    assert result.success is False
     mockDelete.assert_not_awaited()
 
 
@@ -391,5 +421,122 @@ async def test_pinnedAddRequiresTrustedApproval(mockAdd, mockLog):
         mode="pinned",
     )
 
-    assert await executeAction(action) is False
+    result = await executeAction(action)
+    assert result.success is False
     mockAdd.assert_not_awaited()
+
+
+
+
+# ===========================================================================
+# executeAction — 生效状态随结果带出
+# ===========================================================================
+
+@pytest.mark.asyncio
+@patch("utils.llm.memory.action.getMemoryByID", new_callable=AsyncMock)
+@patch("utils.llm.memory.action.addMemory", new_callable=AsyncMock)
+async def test_executeActionReturnsWrittenRecordAfterAdd(mockAdd, mockGet):
+    """add 成功后带出读回的记录：新 ID 与规范化后的范围 / 优先级 / 模式都来自记录。"""
+    mockAdd.return_value = 123
+    mockGet.return_value = _memoryRecord(
+        id=123, content="新内容", tags=["a"], priority=0, mode="contextual", retrievalHint=None,
+    )
+    action = MemoryAction(
+        action="add", scopeType="global", scopeID="global", content="新内容", tags=["a"],
+    )
+
+    result = await executeAction(action)
+
+    assert result.success is True
+    assert result.fields == {
+        "action": "add", "scopeType": "global", "scopeID": "global", "memoryID": 123,
+        "content": "新内容", "tags": ["a"], "priority": 0, "mode": "contextual", "retrievalHint": "",
+    }
+    mockGet.assert_awaited_once_with(123)
+
+
+@pytest.mark.asyncio
+@patch("utils.llm.memory.action.updateMemory", new_callable=AsyncMock)
+@patch("utils.llm.memory.action.getMemoryByID", new_callable=AsyncMock)
+async def test_executeActionReturnsMergedRecordAfterPartialUpdate(mockGet, mockUpdate):
+    """update 只提交 content 时，结果带出的是写后读回的完整状态，不是提交的补丁。"""
+    # validateAction 与执行前的目标快照各读一次，写后读回第三次；
+    # 正文变了而没给新 hint，写后的记录里旧 hint 已失效
+    mockGet.side_effect = [
+        _memoryRecord(), _memoryRecord(), _memoryRecord(content="改后内容", retrievalHint=None),
+    ]
+    mockUpdate.return_value = True
+    action = MemoryAction(
+        action="update", scopeType="global", scopeID="global", memoryID=7, content="改后内容",
+    )
+
+    result = await executeAction(action, humanApproved=True, expectedState="state")
+
+    assert result.success is True
+    assert result.fields["content"] == "改后内容"
+    assert result.fields["tags"] == ["旧标签"]
+    assert result.fields["priority"] == 1
+    assert result.fields["retrievalHint"] == ""
+
+
+@pytest.mark.asyncio
+@patch("utils.llm.memory.action.deleteMemory", new_callable=AsyncMock)
+@patch("utils.llm.memory.action.getMemoryByID", new_callable=AsyncMock)
+async def test_executeActionReturnsDeletedRecordBeforeDelete(mockGet, mockDelete):
+    """delete 成功后带出删除前的目标快照：记录已经不在了，不再读回。"""
+    target = _memoryRecord(content="将被删除")
+    mockGet.side_effect = [target, target]
+    mockDelete.return_value = True
+    action = MemoryAction(action="delete", scopeType="global", scopeID="global", memoryID=7)
+
+    result = await executeAction(action, humanApproved=True, expectedState="state")
+
+    assert result.success is True
+    assert result.fields["action"] == "delete"
+    assert result.fields["content"] == "将被删除"
+    assert mockGet.await_count == 2
+
+
+@pytest.mark.asyncio
+@patch("utils.llm.memory.action.logSystemEvent", new_callable=AsyncMock)
+@patch("utils.llm.memory.action.getMemoryByID", new_callable=AsyncMock)
+@patch("utils.llm.memory.action.addMemory", new_callable=AsyncMock)
+async def test_executeActionTreatsReadBackFailureAsSuccess(mockAdd, mockGet, mockLog):
+    """写入成功但读不回记录：仍是成功，fields 为 None 并记 WARNING。"""
+    mockAdd.return_value = 123
+    mockGet.return_value = None
+    action = MemoryAction(action="add", scopeType="global", scopeID="global", content="新内容")
+
+    result = await executeAction(action)
+
+    assert result == MemoryActionResult(success=True, fields=None)
+    assert any(
+        "生效状态读取失败" in str(call.args[0])
+        for call in mockLog.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actionName", ["update", "delete"])
+async def test_failedWriteCarriesNoFields(actionName):
+    """update / delete 写入失败：success=False，且不带记录状态。"""
+    action = MemoryAction(
+        action=actionName, scopeType="global", scopeID="global", memoryID=7,
+        **({"content": "改后内容"} if actionName == "update" else {}),
+    )
+    with (
+        patch(
+            "utils.llm.memory.action.getMemoryByID",
+            new_callable=AsyncMock,
+            side_effect=[_memoryRecord(), _memoryRecord()],
+        ),
+        patch(
+            f"utils.llm.memory.action.{actionName}Memory",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+    ):
+        result = await executeAction(action, humanApproved=True, expectedState="state")
+
+    assert result == MemoryActionResult(success=False)
+    assert result.fields is None

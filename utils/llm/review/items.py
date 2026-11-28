@@ -148,8 +148,16 @@ def makeMemoryReviewItem(
     opsID: str,
     userID: str | int | None = None,
     displayBlocks: DisplayBlocks | None = None,
+    forkOf: dict | None = None,
+    sourceTaskID: str = "",
+    sourceOperationIndex: int = 0,
 ) -> dict:
-    """构造 memory 审核项；``action`` 可包含批准时使用的目标状态快照。"""
+    """构造 memory 审核项；``action`` 可包含批准时使用的目标状态快照。
+
+    forkOf / sourceTaskID / sourceOperationIndex 记住产生这条操作的任务定位
+    （形状与回复审核项、工具审批票据一致），审核卡的每次改写都从这里还原
+    任务行。
+    """
     return {
         "kind": "memory",
         "action": action,
@@ -158,6 +166,9 @@ def makeMemoryReviewItem(
         "opsID": opsID,
         "userID": str(userID) if userID is not None else None,
         "displayBlocks": displayBlocks,
+        "forkOf": forkOf,
+        "sourceTaskID": sourceTaskID,
+        "sourceOperationIndex": sourceOperationIndex,
     }
 
 
@@ -169,6 +180,9 @@ def addMemoryReviewItem(
     opsID: str,
     userID: str | int | None = None,
     displayBlocks: DisplayBlocks | None = None,
+    forkOf: dict | None = None,
+    sourceTaskID: str = "",
+    sourceOperationIndex: int = 0,
 ):
     """
     将 LLM 记忆操作加入审核队列。
@@ -180,6 +194,8 @@ def addMemoryReviewItem(
         opsID: 审核通知发送给哪个 ops
         userID: 触发用户 ID
         displayBlocks: 审核卡结构化展示块（console/chatScreen 路径恒为 None，见 capability/memory.py 的 submitMemoryAction）
+        forkOf: 产生该操作的任务定位（makeForkRef 的结果）
+        sourceTaskID / sourceOperationIndex: 分叉重试时原任务的定位
     """
     getReviewQueue().put_nowait(makeMemoryReviewItem(
         action=action,
@@ -188,6 +204,9 @@ def addMemoryReviewItem(
         opsID=opsID,
         userID=userID,
         displayBlocks=displayBlocks,
+        forkOf=forkOf,
+        sourceTaskID=sourceTaskID,
+        sourceOperationIndex=sourceOperationIndex,
     ))
 
 
@@ -309,6 +328,9 @@ def putMemoryReview(
     opsID,
     userID,
     displayBlocks: DisplayBlocks | None = None,
+    forkOf: dict | None = None,
+    sourceTaskID: str = "",
+    sourceOperationIndex: int = 0,
 ) -> str:
     """保存 Telegram memory 审核项及其独立的反向索引。"""
     # memory 审核与 reply 审核使用独立 key 前缀，避免同一聊天中两个审核卡片
@@ -321,6 +343,9 @@ def putMemoryReview(
         "opsID": opsID,
         "userID": userID,
         "displayBlocks": displayBlocks,
+        "forkOf": forkOf,
+        "sourceTaskID": sourceTaskID,
+        "sourceOperationIndex": sourceOperationIndex,
         "createdAt": time.time(),
     }
     botData[editIndexKey(reviewMsgID)] = key

@@ -4,21 +4,26 @@ tests/utils/llm/review/test_cards.py
 测试 Telegram 审核卡的文字与键盘（utils/llm/review/cards.py）：
     - renderReviewCard：回复审核卡的文字、转义、截断与键盘
     - renderMemoryReviewCard：记忆操作审核卡的字段行、提示与键盘
+    - formatMemoryResultText：记忆操作批准后的结果卡（生效状态、降级、截断顺序）
+    - buildItemMetaLines：从审核项还原任务进度行与分叉来源行
     - displayBlocks：结构化展示块按消息配对渲染，空块退回原始文本
 """
 
 from telegram import InlineKeyboardMarkup
 
-from config import LLM_TASK_MAX_MODEL_CALLS
+from config import LLM_TASK_MAX_MODEL_CALLS, TG_MESSAGE_MAX_LEN
 
 from utils.llm.models import DisplayBlocks
 from utils.llm.operation.types import TaskOutcome, TaskStatus
 from utils.llm.review.cards import (
     buildForkSourceLine,
+    buildItemMetaLines,
     buildProgressLine,
     formatForkOutcome,
+    formatMemoryResultText,
     renderMemoryReviewCard,
     renderReviewCard,
+    truncateCardText,
 )
 
 
@@ -208,6 +213,147 @@ class TestRenderMemoryReviewCard:
                 assert parts[0] == "llm"
                 assert parts[1] == "memreview"
                 assert parts[3] == "888"
+
+
+
+
+# ===========================================================================
+# 记忆操作批准后的结果卡
+# ===========================================================================
+
+# 执行结果带出的生效记录（MemoryActionResult.fields）
+_RESULT_FIELDS = {
+    "action": "update",
+    "scopeType": "global",
+    "scopeID": "global",
+    "memoryID": 9,
+    "content": "改后事实",
+    "tags": ["偏好", "饮食"],
+    "priority": 1,
+    "mode": "contextual",
+    "retrievalHint": "问口味时相关",
+}
+
+
+class TestFormatMemoryResultText:
+    def test_add_card_lists_effective_record(self):
+        fields = dict(_RESULT_FIELDS, action="add", memoryID=123, tags=[], retrievalHint="")
+        action = {"action": "add", "scopeType": "global", "scopeID": "global", "content": "新事实", "reason": "模型给的理由"}
+
+        text = formatMemoryResultText(fields, action, "触发")
+
+        assert text.startswith("[记忆操作已批准 · 已生效]\n\n<b>操作</b>：ADD\n")
+        assert "<b>记忆 ID</b>：#123" in text
+        assert "<b>生效内容</b>：改后事实" in text
+        # 读回的记录里没有标签 / 检索说明也是事实，显式写 (无)
+        assert "<b>标签</b>：(无)" in text
+        assert "<b>检索说明</b>：(无)" in text
+        assert "理由" not in text
+        assert "<b>触发消息</b>" in text
+
+    def test_update_card_shows_merged_state_not_patch(self):
+        """update 只提交 content 时，展示的是执行结果带出的完整状态。"""
+        action = {
+            "action": "update", "scopeType": "global", "scopeID": "global", "memoryID": 9,
+            "content": "改后事实", "originalContent": "旧事实",
+        }
+
+        text = formatMemoryResultText(_RESULT_FIELDS, action, "触发")
+
+        assert "<b>操作</b>：UPDATE" in text
+        assert "<b>标签</b>：偏好, 饮食" in text
+        assert "<b>优先级</b>：1" in text
+        assert "<b>模式</b>：contextual" in text
+        assert "<b>检索说明</b>：问口味时相关" in text
+        assert "旧事实" not in text
+        assert "新内容" not in text
+
+    def test_delete_card_shows_record_before_deletion(self):
+        fields = dict(_RESULT_FIELDS, action="delete", content="被删的事实")
+        action = {"action": "delete", "scopeType": "global", "scopeID": "global", "memoryID": 9}
+
+        text = formatMemoryResultText(fields, action, "触发")
+
+        assert text.startswith("[记忆操作已批准 · 已删除]")
+        assert "<b>已删除内容</b>：被删的事实" in text
+
+    def test_missing_fields_falls_back_to_submitted_action(self):
+        """读回失败：退回提交内容并注明；update 没带的字段不当成空。"""
+        action = {
+            "action": "update", "scopeType": "global", "scopeID": "global", "memoryID": 9,
+            "content": "改后事实", "originalMode": "pinned",
+        }
+
+        text = formatMemoryResultText(None, action, "触发")
+
+        assert "<b>生效内容</b>：改后事实" in text
+        assert "（生效后的状态读取失败，以上为提交内容）" in text
+        assert "标签" not in text
+        # 未提交 mode，取审核时的原模式
+        assert "<b>模式</b>：pinned" in text
+        assert "检索说明" not in text
+
+    def test_meta_lines_follow_title(self):
+        progress = buildProgressLine("t1", 2, 3)
+        source = buildForkSourceLine("t0", 4)
+
+        text = formatMemoryResultText(_RESULT_FIELDS, {}, "触发", progressLine=progress, forkSourceLine=source)
+
+        assert text.startswith(f"[记忆操作已批准 · 已生效]\n<i>{progress}\n{source}</i>\n")
+
+    def test_long_trigger_block_is_cut_after_fields(self):
+        """触发消息超长时被截的只是触发消息区：记忆字段全部保留、总长不超过 TG 上限。"""
+        blocks = _blocks(pairs=[
+            {"replyLine": "", "currentText": "长" * 1800},
+            {"replyLine": "", "currentText": "文" * 1800},
+            {"replyLine": "", "currentText": "字" * 1800},
+        ])
+
+        text = truncateCardText(
+            formatMemoryResultText(_RESULT_FIELDS, {}, "触发", displayBlocks=blocks), TG_MESSAGE_MAX_LEN,
+        )
+
+        assert len(text) <= TG_MESSAGE_MAX_LEN
+        assert "<b>检索说明</b>：问口味时相关" in text
+        assert "<b>触发消息</b>" in text
+        assert text.index("检索说明") < text.index("触发消息") < text.index("内容过长")
+
+    def test_escapes_record_content(self):
+        fields = dict(_RESULT_FIELDS, content="<b>假粗体</b> & more")
+
+        text = formatMemoryResultText(fields, {}, "触发")
+
+        assert "<b>假粗体</b>" not in text
+        assert "&lt;b&gt;假粗体&lt;/b&gt; &amp; more" in text
+
+
+
+
+# ===========================================================================
+# 审核项的任务定位行
+# ===========================================================================
+
+class TestBuildItemMetaLines:
+    def test_item_with_fork_and_source(self):
+        item = {
+            "forkOf": {"taskID": "t1", "contextID": "c1", "operationIndex": 2, "modelCall": 3},
+            "sourceTaskID": "t0",
+            "sourceOperationIndex": 4,
+        }
+
+        progress, source = buildItemMetaLines(item)
+
+        assert progress == buildProgressLine("t1", 3, 2)
+        assert source == "分叉自 任务 t0 · 操作 #4"
+
+    def test_item_with_fork_but_no_source(self):
+        item = {"forkOf": {"taskID": "t1", "contextID": "c1", "operationIndex": 2, "modelCall": 3}}
+
+        assert buildItemMetaLines(item) == (buildProgressLine("t1", 3, 2), "")
+
+    def test_legacy_item_without_locating_keys(self):
+        """升级前发出的审核项没有定位键：两个空串，卡片只是没有任务行。"""
+        assert buildItemMetaLines({"action": {}}) == ("", "")
 
 
 
