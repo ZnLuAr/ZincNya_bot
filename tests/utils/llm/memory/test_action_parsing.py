@@ -15,10 +15,12 @@ from utils.llm.memory.action import (
     MemoryAction,
     MemoryActionContext,
     MemoryActionResult,
-    executeAction,
+    applyApprovedAction,
+    autoExecuteAction,
     parseActionDict,
     validateAction,
 )
+from utils.llm.memory.database import MemoryWriteConflict
 
 
 def _addArgs(**overrides) -> dict:
@@ -311,7 +313,7 @@ async def test_globalContextualAddKeepsProductAutoWritePolicy(mockAdd, mockGet):
         mode="contextual",
     )
 
-    result = await executeAction(action)
+    result = await autoExecuteAction(action)
 
     assert result.success is True
     mockAdd.assert_awaited_once()
@@ -331,12 +333,13 @@ async def test_privateContextualAddStillRequiresHumanApproval(mockAdd, mockLog):
         mode="contextual",
     )
 
-    result = await executeAction(
+    result = await autoExecuteAction(
         action,
         actionContext=MemoryActionContext(chatID="current-chat"),
     )
 
     assert result.success is False
+    assert result.reason == "approvalRequired"
     assert result.fields is None
 
     mockAdd.assert_not_awaited()
@@ -357,12 +360,13 @@ async def test_crossScopeExecuteIsRejectedBeforeWrite(mockAdd):
         content="不应写入",
     )
 
-    result = await executeAction(
+    result = await autoExecuteAction(
         action,
         actionContext=MemoryActionContext(chatID="current-chat"),
     )
 
     assert result.success is False
+    assert result.reason == "validation"
 
     mockAdd.assert_not_awaited()
 
@@ -399,13 +403,10 @@ async def test_invalidTargetModeFailsClosed(targetMode):
         error = await validateAction(action)
         assert error is not None
         assert "mode 无效" in error
-        result = await executeAction(
-            action,
-            humanApproved=True,
-            expectedState="ignored",
-        )
+        result = await applyApprovedAction(action, expectedState="ignored")
 
     assert result.success is False
+    assert result.reason == "validation"
     mockDelete.assert_not_awaited()
 
 
@@ -421,15 +422,16 @@ async def test_pinnedAddRequiresTrustedApproval(mockAdd, mockLog):
         mode="pinned",
     )
 
-    result = await executeAction(action)
+    result = await autoExecuteAction(action)
     assert result.success is False
+    assert result.reason == "approvalRequired"
     mockAdd.assert_not_awaited()
 
 
 
 
 # ===========================================================================
-# executeAction — 生效状态随结果带出
+# applyApprovedAction — 生效状态随结果带出
 # ===========================================================================
 
 @pytest.mark.asyncio
@@ -445,9 +447,10 @@ async def test_executeActionReturnsWrittenRecordAfterAdd(mockAdd, mockGet):
         action="add", scopeType="global", scopeID="global", content="新内容", tags=["a"],
     )
 
-    result = await executeAction(action)
+    result = await autoExecuteAction(action)
 
     assert result.success is True
+    assert result.reason is None
     assert result.fields == {
         "action": "add", "scopeType": "global", "scopeID": "global", "memoryID": 123,
         "content": "新内容", "tags": ["a"], "priority": 0, "mode": "contextual", "retrievalHint": "",
@@ -470,13 +473,16 @@ async def test_executeActionReturnsMergedRecordAfterPartialUpdate(mockGet, mockU
         action="update", scopeType="global", scopeID="global", memoryID=7, content="改后内容",
     )
 
-    result = await executeAction(action, humanApproved=True, expectedState="state")
+    result = await applyApprovedAction(action, expectedState="state")
 
     assert result.success is True
     assert result.fields["content"] == "改后内容"
     assert result.fields["tags"] == ["旧标签"]
     assert result.fields["priority"] == 1
     assert result.fields["retrievalHint"] == ""
+    # 批准路径的 guard 绑定的是审核时保存的快照
+    assert mockUpdate.await_args.kwargs["guard"].expectedState == "state"
+    assert mockUpdate.await_args.kwargs["guard"].allowPinned is True
 
 
 @pytest.mark.asyncio
@@ -489,12 +495,43 @@ async def test_executeActionReturnsDeletedRecordBeforeDelete(mockGet, mockDelete
     mockDelete.return_value = True
     action = MemoryAction(action="delete", scopeType="global", scopeID="global", memoryID=7)
 
-    result = await executeAction(action, humanApproved=True, expectedState="state")
+    result = await applyApprovedAction(action, expectedState="state")
 
     assert result.success is True
     assert result.fields["action"] == "delete"
     assert result.fields["content"] == "将被删除"
     assert mockGet.await_count == 2
+
+
+@pytest.mark.asyncio
+@patch("utils.llm.memory.action.updateMemory", new_callable=AsyncMock)
+@patch("utils.llm.memory.action.getMemoryByID", new_callable=AsyncMock)
+async def test_writeConflictIsReportedAsTargetChanged(mockGet, mockUpdate):
+    """guard 拒绝写入（目标已被改过）是可区分的失败：reason=targetChanged，不落成 writeFailed。"""
+    mockGet.side_effect = [_memoryRecord(), _memoryRecord()]
+    mockUpdate.side_effect = MemoryWriteConflict("state mismatch")
+    action = MemoryAction(
+        action="update", scopeType="global", scopeID="global", memoryID=7, content="改后内容",
+    )
+
+    result = await applyApprovedAction(action, expectedState="stale-state")
+
+    assert result.success is False
+    assert result.reason == "targetChanged"
+    assert result.fields is None
+
+
+@pytest.mark.asyncio
+@patch("utils.llm.memory.action.getMemoryByID", new_callable=AsyncMock)
+async def test_approvedActionOnMissingTargetIsValidationFailure(mockGet):
+    """批准后目标已不存在：reason=validation，调用方据此判断不能靠重新确认恢复。"""
+    mockGet.return_value = None
+    action = MemoryAction(action="delete", scopeType="global", scopeID="global", memoryID=7)
+
+    result = await applyApprovedAction(action, expectedState="state")
+
+    assert result.success is False
+    assert result.reason == "validation"
 
 
 @pytest.mark.asyncio
@@ -507,7 +544,7 @@ async def test_executeActionTreatsReadBackFailureAsSuccess(mockAdd, mockGet, moc
     mockGet.return_value = None
     action = MemoryAction(action="add", scopeType="global", scopeID="global", content="新内容")
 
-    result = await executeAction(action)
+    result = await autoExecuteAction(action)
 
     assert result == MemoryActionResult(success=True, fields=None)
     assert any(
@@ -519,7 +556,7 @@ async def test_executeActionTreatsReadBackFailureAsSuccess(mockAdd, mockGet, moc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("actionName", ["update", "delete"])
 async def test_failedWriteCarriesNoFields(actionName):
-    """update / delete 写入失败：success=False，且不带记录状态。"""
+    """update / delete 写入失败：success=False、reason=writeFailed，且不带记录状态。"""
     action = MemoryAction(
         action=actionName, scopeType="global", scopeID="global", memoryID=7,
         **({"content": "改后内容"} if actionName == "update" else {}),
@@ -536,7 +573,7 @@ async def test_failedWriteCarriesNoFields(actionName):
             return_value=False,
         ),
     ):
-        result = await executeAction(action, humanApproved=True, expectedState="state")
+        result = await applyApprovedAction(action, expectedState="state")
 
-    assert result == MemoryActionResult(success=False)
+    assert result == MemoryActionResult(success=False, reason="writeFailed")
     assert result.fields is None

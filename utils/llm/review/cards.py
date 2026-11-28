@@ -17,7 +17,7 @@ from config import LLM_TASK_MAX_MODEL_CALLS, TG_MESSAGE_MAX_LEN
 from utils.llm.models import DisplayBlocks
 from utils.telegramHelpers import escapeHtml, truncateText
 
-from .items import extractMemoryActionFields
+from .items import extractMemoryActionFields, getForkRef
 
 
 # 审核卡片截断长度（按显示需要设定，非业务阈值——改动触发源是卡片排版而非业务需求，
@@ -108,13 +108,12 @@ def buildForkSourceLine(sourceTaskID: str, sourceOperationIndex: int) -> str:
 def buildItemMetaLines(item: dict) -> tuple[str, str]:
     """从审核项保存的任务定位还原（进度行, 来源行）同一张卡的各次改写共用。
 
-    forkOf 由 makeForkRef 产出；
-    定位键缺失（升级前发出的旧条目）时返回两个空串，此时卡片只是没有任务行。
+    定位缺失（升级前发出的旧条目）时返回两个空串，此时卡片只是没有任务行。
     """
-    forkOf = item.get("forkOf")
+    forkRef = getForkRef(item)
     progressLine = ""
-    if forkOf:
-        progressLine = buildProgressLine(forkOf["taskID"], forkOf["modelCall"], forkOf["operationIndex"])
+    if forkRef is not None:
+        progressLine = buildProgressLine(forkRef.taskID, forkRef.modelCall, forkRef.operationIndex)
     return (
         progressLine,
         buildForkSourceLine(item.get("sourceTaskID") or "", item.get("sourceOperationIndex") or 0),

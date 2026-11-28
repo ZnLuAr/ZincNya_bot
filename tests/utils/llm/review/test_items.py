@@ -44,6 +44,9 @@ from utils.llm.review.items import (
 # 过期判定两侧各留的余量（秒），避免用例卡在 TTL 边界上
 _TTL_MARGIN_SECONDS = 60
 
+# 完整的任务定位（ForkRef.toDict 的形状）
+_FORK = {"taskID": "t", "contextID": "c", "operationIndex": 1, "modelCall": 1}
+
 
 
 
@@ -331,11 +334,12 @@ class TestReviewItemAbilities:
         assert canEditReviewItem(item) is expected
 
     @pytest.mark.parametrize("item, expected", [
-        ({"kind": "reply", "forkOf": {"taskID": "t"}}, True),
         ({}, False),                                             # 无生成定位不可分叉
         ({"kind": "reply"}, False),                              # 旧格式审核项缺 forkOf
-        ({"kind": "memory", "action": {"action": "add"}, "forkOf": {"taskID": "t"}}, False),
-        ({"kind": "other", "forkOf": {"taskID": "t"}}, False),
+        ({"kind": "reply", "forkOf": {"taskID": "t"}}, False),   # 残缺的定位是损坏条目，不能拿去分叉
+        ({"kind": "memory", "action": {"action": "add"}, "forkOf": _FORK}, False),
+        ({"kind": "other", "forkOf": _FORK}, False),
+        ({"kind": "reply", "forkOf": _FORK}, True),
     ])
     def test_can_retry(self, item, expected):
         assert canRetryReviewItem(item) is expected

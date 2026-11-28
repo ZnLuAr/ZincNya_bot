@@ -1,6 +1,6 @@
 # LLM Handler 架构文档
 
-> 最后更新：2026-11-27
+> 最后更新：2026-11-28
 >
 > Written by ZincNya~ ❤
 
@@ -566,14 +566,16 @@ LLM 输出 `memory_action` 操作、想要新增 / 修改 / 删除记忆时，�
 
 | 条件 | 行为 |
 |------|------|
-| `memoryAutoApprove == True` 且操作是普通 `global + contextual` | `executeAction(...)` 立即执行，无需管理员插手；执行失败时不丢弃，转入下方的人工审核分支 |
+| `memoryAutoApprove == True` 且操作是普通 `global + contextual` | `autoExecuteAction(...)` 立即执行，无需管理员插手；执行失败时不丢弃，转入下方的人工审核分支 |
 | `memoryAutoApprove == True` 且操作是 `chat/user`、涉及 pinned 或目标状态不明确 | 不自动执行，仍进入下方 console 或 Telegram 人工审核分支 |
 | `memoryAutoApprove == False` 且 `autoMode == "console"` | 推入控制台审核队列，等管理员手动确认 |
 | `memoryAutoApprove == False` 且非 console | 给管理员推送 Telegram 记忆审核卡片 |
 
 分发的去向会作为操作结果交还给模型：自动执行成功记为已完成，进入人工审核记为已送审（批准前不会生效）。没有审核人时 `submitMemoryAction` 会记一条 WARNING、不提交操作，模型看到的结果是失败；不过 `_runLLMPipeline` 在调用模型之前就已经拦下没有管理员的情况，正常流程走不到这一步。
 
-Telegram 端批准成功后，审核卡改写为结果卡，展示这次操作实际生效的记录状态。`executeAction` 交回的不是 bool 而是 `MemoryActionResult`：`fields` 是 add / update 写入后读回的记录（update 只提交部分字段时也是合并后的完整状态），delete 则是删除前的目标快照；写入成功但读不回记录时仍是成功，结果卡退回提交内容并注明。结果卡的字段行依次是操作、范围、记忆 ID、生效内容（删除操作标为已删除内容）、标签、优先级、模式、检索说明，触发消息区放在最后，截到 Telegram 上限时被截掉的只会是触发消息。审核项里保存了产生它的任务定位（`forkOf`，分叉重试时还有原任务的 `sourceTaskID` / `sourceOperationIndex`），结果卡、冲突刷新与 `:edit` 重渲染都从这里还原任务 UUID 与分叉来源；升级前发出的审核项没有这些键，卡片只是没有任务行。审核项在改写卡片之前就摘掉了——写入已经生效，改写失败时这张卡也不能再被批准一次（add 会重复写入）。
+Telegram 端批准成功后，审核卡改写为结果卡，展示这次操作实际生效的记录状态。批准走 `approveMemoryReview`（console / chatScreen 也走它），它调 `applyApprovedAction` 并交回 `MemoryApproval`：`fields` 是 add / update 写入后读回的记录（update 只提交部分字段时也是合并后的完整状态），delete 则是删除前的目标快照；写入成功但读不回记录时仍是成功，结果卡退回提交内容并注明。结果卡的字段行依次是操作、范围、记忆 ID、生效内容（删除操作标为已删除内容）、标签、优先级、模式、检索说明，触发消息区放在最后，截到 Telegram 上限时被截掉的只会是触发消息。审核项里保存了产生它的任务定位（`forkOf`，分叉重试时还有原任务的 `sourceTaskID` / `sourceOperationIndex`），结果卡、冲突刷新与 `:edit` 重渲染都从这里还原任务 UUID 与分叉来源；升级前发出的审核项没有这些键，卡片只是没有任务行。审核项在改写卡片之前就摘掉了——写入已经生效，改写失败时这张卡也不能再被批准一次（add 会重复写入）。
+
+批准失败时分两种处置，由 `MemoryApproval.needReconfirm` 决定：目标在审核期间被人改过（`reason == "targetChanged"`）时，审核项刷成当前目标状态、卡片保留批准按钮让人核对后再点；目标已不存在或不再允许修改（`validation`）时，审核项摘掉、卡片去掉批准按钮并标注已作废——再点一次也只会再失败。写入本身失败（`writeFailed`）按能否刷到目标状态归入这两种之一。
 
 ---
 

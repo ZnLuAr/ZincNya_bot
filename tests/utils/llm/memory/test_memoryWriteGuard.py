@@ -5,7 +5,9 @@ from unittest.mock import patch
 import pytest
 
 import utils.core.crypto as crypto
-from utils.llm.memory.database import addMemory, getMemoryByID, updateMemory
+from utils.llm.memory.database import (
+    MemoryWriteConflict, addMemory, getMemoryByID, updateMemory, deleteMemory,
+)
 from utils.llm.memory.types import MemoryWriteGuard, buildMemoryStateFingerprint
 
 
@@ -68,7 +70,9 @@ async def test_staleGuardCannotOverwriteChangedTarget(tmpKey, patchRun):
     )
     patchRun.commit()
 
-    assert await updateMemory(memoryID, content="新事实", guard=guard) is False
+    # guard 拒绝是调用方要处置的预期结果：抛 MemoryWriteConflict，不混成「目标不存在」的 False
+    with pytest.raises(MemoryWriteConflict):
+        await updateMemory(memoryID, content="新事实", guard=guard)
     assert (await getMemoryByID(memoryID))["content"] == "旧事实"
 
 
@@ -78,12 +82,37 @@ async def test_contextualGuardCannotWritePinnedTarget(tmpKey, patchRun):
     memory = await getMemoryByID(memoryID)
     guard = _guard(memory)
 
-    assert await updateMemory(
-        memoryID,
-        mode="pinned",
-        guard=guard,
-    ) is False
+    with pytest.raises(MemoryWriteConflict):
+        await updateMemory(
+            memoryID,
+            mode="pinned",
+            guard=guard,
+        )
     assert (await getMemoryByID(memoryID))["mode"] == "contextual"
+
+
+@pytest.mark.asyncio
+async def test_staleGuardCannotDeleteChangedTarget(tmpKey, patchRun):
+    memoryID = await addMemory("user", "42", "旧事实", source="inferred")
+    guard = _guard(await getMemoryByID(memoryID))
+    patchRun.execute(
+        "UPDATE memory_entries SET priority = 2 WHERE id = ?",
+        (memoryID,),
+    )
+    patchRun.commit()
+
+    with pytest.raises(MemoryWriteConflict):
+        await deleteMemory(memoryID, guard=guard)
+    assert await getMemoryByID(memoryID) is not None
+
+
+@pytest.mark.asyncio
+async def test_missingTargetStillReturnsFalse(tmpKey, patchRun):
+    """目标不存在不是 guard 冲突：两种失败要能区分，这里保持返回 False、不抛。"""
+    guard = _guard({"scope_type": "user", "scope_id": "42", "mode": "contextual"}, allowPinned=True)
+
+    assert await updateMemory(999999, content="新事实", guard=guard) is False
+    assert await deleteMemory(999999, guard=guard) is False
 
 
 @pytest.mark.asyncio
@@ -104,9 +133,10 @@ async def test_guardNeverModifiesManualMemory(tmpKey, patchRun):
     memoryID = await addMemory("global", None, "人工事实", source="manual")
     memory = await getMemoryByID(memoryID)
 
-    assert await updateMemory(
-        memoryID,
-        content="模型改写",
-        guard=_guard(memory, allowPinned=True),
-    ) is False
+    with pytest.raises(MemoryWriteConflict):
+        await updateMemory(
+            memoryID,
+            content="模型改写",
+            guard=_guard(memory, allowPinned=True),
+        )
     assert (await getMemoryByID(memoryID))["content"] == "人工事实"

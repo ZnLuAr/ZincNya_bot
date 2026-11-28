@@ -4,8 +4,13 @@ utils/llm/review/actions.py
 审核动作：批准（发送回复或执行记忆操作）、重试、补充反馈重试、取消、编辑。
 回复审核终结时收尾触发消息的 reaction（送审标记让位，见 settleTriggerReaction）。
 
-console 与 chatScreen 两端直接使用；Telegram 按钮的重试也走这里，批准 / 取消
-在 handlers/llmReview.py 里连同卡片回显一起处理。
+三个入口（Telegram 按钮 / console / chatScreen）各管自己的交互。记忆项的批准
+只有 approveMemoryReview 一处（它交回 MemoryApproval，调用方按 needReconfirm
+决定把审核项放回待审还是作废）。回复项在队列入口（console / chatScreen）直接
+走 reviewSend / reviewCancel；Telegram 条目存的是 triggerMsgID 而不是队列条目的
+messageID，且发送成功后要先改卡、摘掉审核项再做回执与收尾，所以 Telegram
+入口自己调 sendLLMReply，回执与收尾仍用这里的 sentReceipt / cancelledReceipt /
+writeReviewReceipt / settleTriggerReaction。Telegram 按钮的重试也走这里。
 
 重试是分叉：以被点击的待审操作为分叉点创建新任务（runRequest 的 fork 模式），
 新任务的发言与记忆操作走真实能力再次送审，原审核项保持可批准 / 取消。因此
@@ -16,6 +21,7 @@ console 与 chatScreen 两端直接使用；Telegram 按钮的重试也走这里
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from telegram import ReactionTypeEmoji
@@ -26,12 +32,13 @@ from utils.core.logger import logAction, logSystemEvent, LogLevel, LogChildType
 from utils.llm.capability import makeDeliveryCapabilities
 from utils.llm.capability.reaction import REACTION_CAPABILITY_NAME, toAllowedEmoji
 from utils.llm.review.basis import takeTaskBasis
+from utils.llm.review.items import getForkRef
 from utils.llm.context.lifecycle import getContextStore
 from utils.llm.memory.action import (
     MemoryAction,
     MemoryActionContext,
+    applyApprovedAction,
     buildMemoryActionReviewPayload,
-    executeAction,
 )
 from utils.llm.operation import OperationStatus, TaskOutcome
 from utils.llm.promptSafety import neutralizePromptDelimiters
@@ -83,7 +90,7 @@ async def reviewRetry(
                     运行中改写状态卡的任务余额行
         logLabel: 重试日志的标签
 
-    返回新任务的 TaskOutcome。forkOf 缺失、任务登记不可用（过期 / 淘汰）或
+    返回新任务的 TaskOutcome。forkOf 缺失或损坏、任务登记不可用（过期 / 淘汰）或
     目标记录已被压缩清理时抛 ValueError，由调用方按用户可纠正错误回执。
     """
     if item.get("kind", "reply") == "memory":
@@ -95,11 +102,11 @@ async def reviewRetry(
             f"反馈过长喵（{len(feedback)}/{LLM_REVIEW_FEEDBACK_MAX_LENGTH} 字），请精简后重试"
         )
 
-    forkOf = item.get("forkOf")
-    if not forkOf:
+    forkRef = getForkRef(item)
+    if forkRef is None:
         raise ValueError("审核项缺少生成任务定位，无法分叉重试")
 
-    basis = takeTaskBasis(forkOf["taskID"])
+    basis = takeTaskBasis(forkRef.taskID)
     if basis is None:
         raise ValueError("重试依据已失效（可能已过期或重启过），无法分叉")
 
@@ -108,13 +115,13 @@ async def reviewRetry(
     # 预检只为在投递状态卡前给出明确回执；正确性由 forkContext 在复制事务内
     # 按同一身份解析保证，预检与复制之间被压缩清理的极小窗口以任务失败收场
     if not await store.hasOperation(
-        forkOf["contextID"], forkOf["taskID"], forkOf["operationIndex"],
+        forkRef.contextID, forkRef.taskID, forkRef.operationIndex,
     ):
         raise ValueError("目标操作记录已不存在（可能已被压缩清理），无法分叉")
 
     # 登记的记录按执行顺序排列：目标操作之前的记录（含同批前序操作）就是
     # 重试任务要当作已有进度继承的范围
-    targetKey = (forkOf["modelCall"], forkOf["operationIndex"])
+    targetKey = (forkRef.modelCall, forkRef.operationIndex)
     targetPos = next(
         (i for i, record in enumerate(basis.records)
          if (record.operation.modelCall, record.operation.index) == targetKey),
@@ -135,7 +142,7 @@ async def reviewRetry(
         f"管理员补充反馈：{neutralizePromptDelimiters(feedback)}\n" if feedback else ""
     )
     retryNote = _RETRY_NOTE_TEMPLATE.format(
-        index=forkOf["operationIndex"], args=argsPreview, feedback=feedbackPart,
+        index=forkRef.operationIndex, args=argsPreview, feedback=feedbackPart,
     )
 
     taskID = str(uuid.uuid4())
@@ -158,12 +165,12 @@ async def reviewRetry(
         bot=bot,
         taskID=taskID,
         fork=ForkStart(
-            parentContextID=forkOf["contextID"],
+            parentContextID=forkRef.contextID,
             modelInput=basis.modelInput,
             inheritedRecords=inheritedRecords,
             retryNote=retryNote,
-            sourceTaskID=forkOf["taskID"],
-            sourceOperationIndex=forkOf["operationIndex"],
+            sourceTaskID=forkRef.taskID,
+            sourceOperationIndex=forkRef.operationIndex,
         ),
         progressCallback=progressCallback,
     )
@@ -172,15 +179,47 @@ async def reviewRetry(
         await finishCards(statusCards, outcome)
 
     title = "LLM 审核：补充反馈重试" if feedback else "LLM 审核：重新生成"
-    detail = f"[{logLabel}] 分叉自 任务 {forkOf['taskID']} #{forkOf['operationIndex']} → {outcome.taskID}"
+    detail = f"[{logLabel}] 分叉自 任务 {forkRef.taskID} #{forkRef.operationIndex} → {outcome.taskID}"
     if feedback:
         detail += f"，补充：{feedback[:_LOG_FEEDBACK_LEN]}"
     await logAction("System", title, detail, LogLevel.INFO, LogChildType.WITH_ONE_CHILD)
     return outcome
 
 
-async def _approveMemoryReview(item: dict) -> bool:
-    """使用审核快照批准 memory 操作；冲突时刷新目标供再次确认。"""
+@dataclass(frozen=True)
+class MemoryApproval:
+    """记忆操作批准的结果；三个入口（Telegram / console / chatScreen）据此决定下一步。"""
+
+    # 是否已生效
+    success: bool
+    # 生效（删除则是删除前）的记录状态；success 为 True 且读回失败时为 None
+    fields: dict | None = None
+    # 失败原因码，取值同 MemoryActionResult.reason；成功时为 None
+    reason: str | None = None
+    # 失败后是否已把传入的审核项刷成当前目标状态——为 True 时调用方应把同一个
+    # item 放回待审，让人核对后再批准；为 False 时目标已不可用，直接作废
+    needReconfirm: bool = False
+
+    def describeFailure(self) -> str:
+        """失败原因的人读提示（含处置：重新确认还是已作废）；成功时没有意义，不要调用。"""
+        if self.needReconfirm:
+            return "目标状态已变化，需要核对当前内容后再次批准"
+        return "操作不能成功执行（目标可能已删除或不再允许修改），已作废"
+
+
+# 这些原因下目标根本没法重新确认，不去刷新
+_NO_REFRESH_REASONS = frozenset({"validation"})
+
+
+async def approveMemoryReview(item: dict) -> MemoryApproval:
+    """批准记忆审核项并执行；失败时尝试把 item 刷成当前目标状态，供再次确认。
+
+    scope 授权只用审核项保存的 chat/user（生成请求带来的可信身份），不用
+    action 里模型给的 scope ID。执行后的生效状态随结果带出，供结果卡展示。
+
+    刷新是原地改 item["action"]：needReconfirm 为 True 时调用方拿同一个 item
+    重渲染待审卡就能看到当前目标；审核项本身留在原来的存储位置不动。
+    """
     actionData = item["action"]
     action = MemoryAction.fromDict(actionData)
     # 审核卡保存的 chat/user 来自生成请求，是批准时仍可信的授权上下文；
@@ -189,19 +228,28 @@ async def _approveMemoryReview(item: dict) -> bool:
         chatID=item.get("chatID"),
         userID=item.get("userID"),
     )
-    result = await executeAction(
+    result = await applyApprovedAction(
         action,
-        humanApproved=True,
-        expectedState=actionData.get("targetState"),
+        expectedState=actionData.get("targetState") or "",
         actionContext=actionContext,
     )
-    success = result.success
-    if not success:
-        await refreshMemoryReviewItem(item)
+    if result.success:
+        await _logMemoryApproval(action, result.fields, success=True)
+        return MemoryApproval(success=True, fields=result.fields)
+
+    needReconfirm = (
+        result.reason not in _NO_REFRESH_REASONS
+        and await refreshMemoryReviewItem(item)
+    )
+    await _logMemoryApproval(action, None, success=False)
+    return MemoryApproval(success=False, reason=result.reason, needReconfirm=needReconfirm)
+
+
+async def _logMemoryApproval(action: MemoryAction, fields: dict | None, *, success: bool) -> None:
     status = "成功" if success else "失败"
     detail = f"scope={action.scopeType}:{action.scopeID}"
     # add 的记录 ID 只在执行结果里
-    memoryID = result.fields["memoryID"] if result.fields else action.memoryID
+    memoryID = fields["memoryID"] if fields else action.memoryID
     if memoryID is not None:
         detail += f", id=#{memoryID}"
     await logAction(
@@ -209,7 +257,6 @@ async def _approveMemoryReview(item: dict) -> bool:
         detail,
         LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
-    return success
 
 
 async def refreshMemoryReviewItem(item: dict) -> bool:
@@ -263,13 +310,13 @@ async def settleTriggerReaction(item: dict, bot) -> None:
         return
 
     emoji = None
-    forkOf = item.get("forkOf")
-    if forkOf:
-        basis = takeTaskBasis(forkOf["taskID"])
+    forkRef = getForkRef(item)
+    if forkRef is not None:
+        basis = takeTaskBasis(forkRef.taskID)
         if basis is None:
             await logSystemEvent(
                 "LLM 审核收尾找不到任务登记，只清除送审标记",
-                f"task={forkOf['taskID']}, chat={chatID}", LogLevel.WARNING,
+                f"task={forkRef.taskID}, chat={chatID}", LogLevel.WARNING,
             )
         else:
             emoji = next(
@@ -298,13 +345,13 @@ async def settleTriggerReaction(item: dict, bot) -> None:
 
 async def writeReviewReceipt(item: dict, receipt: dict) -> None:
     """把审核回执写进产生该内容的操作记录；记录已不存在或存储异常时降级 WARNING。"""
-    forkOf = item.get("forkOf")
-    if not forkOf:
+    forkRef = getForkRef(item)
+    if forkRef is None:
         return
     try:
         store = getContextStore()
         written = await store.appendReceipt(
-            forkOf["contextID"], forkOf["taskID"], forkOf["operationIndex"], receipt,
+            forkRef.contextID, forkRef.taskID, forkRef.operationIndex, receipt,
         )
         if not written:
             await logSystemEvent(
@@ -316,27 +363,27 @@ async def writeReviewReceipt(item: dict, receipt: dict) -> None:
         )
 
 
-async def reviewSend(bot, item: dict) -> bool:
+def sentReceipt(item: dict, chatRowID: int | None) -> dict:
+    """回复已发到目标聊天的审核回执；chatRowID 是聊天历史里的行 ID。"""
+    return {"outcome": "sent", "text": item["reply"], "at": time.time(), "chatRowID": chatRowID}
+
+
+def cancelledReceipt() -> dict:
+    """审核项被取消的审核回执。"""
+    return {"outcome": "cancelled", "at": time.time()}
+
+
+async def reviewSend(bot, item: dict) -> None:
     """
-    发送审核项的 reply 至目标聊天，或执行记忆操作。
+    发送回复审核项的 reply 至目标聊天，写回执并收尾触发消息的 reaction。
 
-    服务 console / chatScreen 两端（TG 按钮走 handlers/llmReview.py 自己的 send 分支，
-    不经此函数）。
-
-    参数:
-        bot: Telegram Bot 实例
-        item: 审核项
-
-    返回:
-        True 表示回复已发送或 memory 已执行；False 表示 memory 目标状态冲突，
-        item 已刷新并应重新入队等待人工确认
+    只处理队列里的回复项（读 messageID）；记忆项的批准走 approveMemoryReview
+    （三条入口共用），传进来按误用抛 ValueError。Telegram 条目不经这里，缘由见
+    模块说明。
     """
-    kind = item.get("kind", "reply")
+    if item.get("kind", "reply") == "memory":
+        raise ValueError("记忆审核项的批准走 approveMemoryReview，不经 reviewSend")
 
-    if kind == "memory":
-        return await _approveMemoryReview(item)
-
-    # kind == "reply"
     chatRowID = await sendLLMReply(
         bot=bot,
         chatID=item["chatID"],
@@ -347,12 +394,8 @@ async def reviewSend(bot, item: dict) -> bool:
         "System", "LLM 审核：发送",
         f"原文：{item['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
-    await writeReviewReceipt(
-        item,
-        {"outcome": "sent", "text": item["reply"], "at": time.time(), "chatRowID": chatRowID},
-    )
+    await writeReviewReceipt(item, sentReceipt(item, chatRowID))
     await settleTriggerReaction(item, bot)
-    return True
 
 
 async def reviewCancel(bot, item: dict) -> None:
@@ -378,7 +421,7 @@ async def reviewCancel(bot, item: dict) -> None:
         "System", "LLM 审核：取消",
         f"原文：{item['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
     )
-    await writeReviewReceipt(item, {"outcome": "cancelled", "at": time.time()})
+    await writeReviewReceipt(item, cancelledReceipt())
     await settleTriggerReaction(item, bot)
 
 

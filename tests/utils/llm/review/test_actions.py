@@ -3,9 +3,9 @@ tests/utils/llm/review/test_actions.py
 
 测试审核动作（utils/llm/review/actions.py）：
     - reviewRetry：以目标操作为分叉点创建新任务（fork 模式），产出走真实能力
-    - reviewSend / reviewCancel：发送回复或执行记忆操作、取消
+    - reviewSend / reviewCancel：发送回复、取消（记忆项的批准不经 reviewSend）
     - reviewEditSubmit / _updateReviewItemText：编辑后的审核项与日志
-    - _approveMemoryReview / refreshMemoryReviewItem：按审核快照批准，冲突时刷新目标
+    - approveMemoryReview / refreshMemoryReviewItem：按审核快照批准，失败时按原因码决定是否刷新目标
 
 约定：
     - 重试用例只替换模型请求（分叉复用登记的模型输入，不重新准备）；假的
@@ -37,8 +37,8 @@ from utils.llm.operation.types import (
     TaskStatus,
 )
 from utils.llm.review.actions import (
-    _approveMemoryReview,
     _updateReviewItemText,
+    approveMemoryReview,
     refreshMemoryReviewItem,
     reviewCancel,
     reviewEditSubmit,
@@ -408,7 +408,7 @@ class TestReviewRetryValidation:
 # ===========================================================================
 
 class TestReviewSend:
-    """reviewSend：回复审核项发到目标聊天，记忆审核项按快照执行"""
+    """reviewSend：回复审核项发到目标聊天；记忆审核项不在这里处理"""
 
     async def test_reply_item_is_sent_as_reply_to_trigger_message(self):
         bot = AsyncMock()
@@ -418,9 +418,8 @@ class TestReviewSend:
             patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None) as mockSend,
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
         ):
-            sent = await reviewSend(bot, item)
+            await reviewSend(bot, item)
 
-        assert sent is True
         mockSend.assert_awaited_once_with(bot=bot, chatID="123", reply="回复", replyToMessageID=9)
         mockLog.assert_awaited_once()
         assert mockLog.await_args.args[1] == "LLM 审核：发送"
@@ -435,32 +434,46 @@ class TestReviewSend:
             patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None) as mockSend,
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
         ):
-            sent = await reviewSend(object(), item)
+            await reviewSend(object(), item)
 
-        assert sent is True
         assert mockSend.await_args.kwargs["replyToMessageID"] is None
 
+    async def test_memory_item_is_rejected(self):
+        """记忆项的批准只有 approveMemoryReview 一条入口：传进 reviewSend 按误用拒绝，不发消息也不执行"""
+        with (
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock) as mockSend,
+            patch("utils.llm.review.actions.applyApprovedAction", new_callable=AsyncMock) as mockExecute,
+        ):
+            with pytest.raises(ValueError):
+                await reviewSend(object(), _memoryItem())
+
+        mockSend.assert_not_awaited()
+        mockExecute.assert_not_awaited()
+
+
+class TestApproveMemoryReview:
+    """approveMemoryReview：三条入口共用的记忆批准——按审核快照执行，失败时按原因码决定是否刷新"""
+
     async def test_memory_item_is_executed_with_snapshot_and_card_identity(self):
-        """记忆审核项：不发消息；按卡片保存的 chat/user 与 targetState 执行，算人工批准"""
+        """记忆审核项：按卡片保存的 chat/user 与 targetState 执行，算人工批准"""
         item = _memoryItem()
 
         with (
-            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None) as mockSend,
             patch(
-                "utils.llm.review.actions.executeAction",
+                "utils.llm.review.actions.applyApprovedAction",
                 new_callable=AsyncMock,
                 return_value=MemoryActionResult(success=True),
             ) as mockExecute,
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
         ):
-            sent = await reviewSend(object(), item)
+            approval = await approveMemoryReview(item)
 
-        assert sent is True
-        mockSend.assert_not_awaited()
+        assert approval.success is True
+        assert approval.reason is None
+        assert approval.needReconfirm is False
         mockExecute.assert_awaited_once()
         assert mockExecute.await_args.args == (MemoryAction.fromDict(item["action"]),)
         assert mockExecute.await_args.kwargs == {
-            "humanApproved": True,
             "expectedState": "old-state",
             "actionContext": MemoryActionContext(chatID="123", userID="42"),
         }
@@ -486,7 +499,6 @@ class TestReviewCancel:
         mockLog.assert_awaited_once()
         assert mockLog.await_args.args[1] == "LLM 审核：记忆操作取消"
         assert mockLog.await_args.args[2] == "update | scope=user:42"
-
 
 
 class TestSettleTriggerReaction:
@@ -547,9 +559,8 @@ class TestSettleTriggerReaction:
             patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None),
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
         ):
-            sent = await reviewSend(bot, self._item())
+            await reviewSend(bot, self._item())
 
-        assert sent is True
         assert self._settledEmoji(bot) == ["👍"]
 
     async def test_cancel_restores_done_reaction(self):
@@ -592,19 +603,20 @@ class TestSettleTriggerReaction:
         assert self._settledEmoji(bot) == []
 
     async def test_send_survives_settle_failure(self):
-        """收尾失败不影响审核动作本身：发送仍算成功。"""
+        """收尾失败不影响审核动作本身：发送正常返回、异常不外抛，只记一条 WARNING。"""
         self._register(self._reactionRecord("❤", OperationStatus.DONE))
         bot = AsyncMock()
         bot.set_message_reaction.side_effect = RuntimeError("boom")
 
         with (
-            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None),
+            patch("utils.llm.review.actions.sendLLMReply", new_callable=AsyncMock, return_value=None) as mockSend,
             patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
-            patch("utils.llm.review.actions.logSystemEvent", new_callable=AsyncMock),
+            patch("utils.llm.review.actions.logSystemEvent", new_callable=AsyncMock) as mockLog,
         ):
-            sent = await reviewSend(bot, self._item())
+            await reviewSend(bot, self._item())
 
-        assert sent is True
+        mockSend.assert_awaited_once()
+        assert mockLog.await_args.args[0] == "LLM 审核收尾 reaction 失败"
 
 
 
@@ -721,6 +733,7 @@ class TestReviewEditSubmit:
 
 @pytest.mark.asyncio
 async def test_failedMemoryApprovalRefreshesTargetSnapshot():
+    """targetChanged：目标被人改过，把 item 刷成当前状态并要求重新确认。"""
     item = {
         "kind": "memory",
         "action": {
@@ -740,22 +753,55 @@ async def test_failedMemoryApprovalRefreshesTargetSnapshot():
 
     with (
         patch(
-            "utils.llm.review.actions.executeAction",
+            "utils.llm.review.actions.applyApprovedAction",
             new_callable=AsyncMock,
-            return_value=MemoryActionResult(success=False),
+            return_value=MemoryActionResult(success=False, reason="targetChanged"),
         ),
         patch(
             "utils.llm.review.actions.buildMemoryActionReviewPayload",
             new_callable=AsyncMock,
             return_value=refreshed,
         ) as mockBuild,
-        patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
+        patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
     ):
-        success = await _approveMemoryReview(item)
+        approval = await approveMemoryReview(item)
 
-    assert success is False
+    assert approval.success is False
+    assert approval.reason == "targetChanged"
+    assert approval.needReconfirm is True
     assert item["action"] == refreshed
     mockBuild.assert_awaited_once()
+    assert mockLog.await_args.args[1] == "LLM 审核：记忆操作 update 失败"
+    assert "再次批准" in approval.describeFailure()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["validation", "writeFailed"])
+async def test_failedMemoryApprovalSkipsRefreshWhenReasonForbids(reason):
+    """validation 不刷新（目标根本没法重新确认）；刷新拿不到快照时 needReconfirm 也是 False。"""
+    item = _memoryItem()
+    snapshot = dict(item["action"])
+
+    with (
+        patch(
+            "utils.llm.review.actions.applyApprovedAction",
+            new_callable=AsyncMock,
+            return_value=MemoryActionResult(success=False, reason=reason),
+        ),
+        patch(
+            "utils.llm.review.actions.buildMemoryActionReviewPayload",
+            new_callable=AsyncMock,
+            return_value={**snapshot, "targetState": ""},
+        ) as mockBuild,
+        patch("utils.llm.review.actions.logAction", new_callable=AsyncMock),
+    ):
+        approval = await approveMemoryReview(item)
+
+    assert approval.needReconfirm is False
+    assert item["action"] == snapshot
+    # validation 连查都不查；writeFailed 查了但没拿到快照
+    assert mockBuild.await_count == (0 if reason == "validation" else 1)
+    assert "已作废" in approval.describeFailure()
 
 
 @pytest.mark.asyncio
@@ -769,15 +815,16 @@ async def test_successfulAddApprovalLogsCreatedRecordID():
 
     with (
         patch(
-            "utils.llm.review.actions.executeAction",
+            "utils.llm.review.actions.applyApprovedAction",
             new_callable=AsyncMock,
             return_value=MemoryActionResult(True, fields),
         ),
         patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
     ):
-        success = await _approveMemoryReview(item)
+        approval = await approveMemoryReview(item)
 
-    assert success is True
+    assert approval.success is True
+    assert approval.fields == fields
     assert "id=#123" in mockLog.await_args.args[2]
 
 
@@ -889,14 +936,27 @@ class TestReviewReceipt:
         store.appendReceipt = AsyncMock(return_value=False)
         monkeypatch.setattr("utils.llm.review.actions.getContextStore", lambda: store)
         item = {"kind": "reply", "originalMsg": "原文", "forkOf": {
-            "taskID": "gone", "contextID": "gone", "operationIndex": 1,
+            "taskID": "gone", "contextID": "gone", "operationIndex": 1, "modelCall": 1,
         }}
 
         with patch("utils.llm.review.actions.logSystemEvent", new_callable=AsyncMock) as mockLog:
             await writeReviewReceipt(item, {"outcome": "cancelled", "at": 1.0})
 
+        store.appendReceipt.assert_awaited_once_with("gone", "gone", 1, {"outcome": "cancelled", "at": 1.0})
         mockLog.assert_awaited_once()
         assert mockLog.await_args.args[0] == "LLM 审核回执落空"
+
+    async def test_item_with_incomplete_forkof_is_skipped(self, monkeypatch):
+        """forkOf 缺键是损坏条目（ForkRef.fromDict 拒绝）：和没有定位一样跳过，不触碰存储。"""
+        def explode():
+            raise AssertionError("不应触碰存储")
+
+        monkeypatch.setattr("utils.llm.review.actions.getContextStore", explode)
+        item = {"kind": "reply", "originalMsg": "原文", "forkOf": {
+            "taskID": "gone", "contextID": "gone", "operationIndex": 1,
+        }}
+
+        await writeReviewReceipt(item, {"outcome": "cancelled", "at": 1.0})
 
     async def test_item_without_forkof_is_skipped(self, monkeypatch):
         """没有分叉定位的审核项直接跳过，不触碰存储。"""

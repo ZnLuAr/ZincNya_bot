@@ -166,7 +166,7 @@ def _seedMemoryReviewEntry(
     return key
 
 
-# 记忆审核项里保存的任务定位（makeForkRef 的形状）
+# 记忆审核项里保存的任务定位（ForkRef.toDict 的形状）
 _MEMORY_FORK = {
     "taskID": "3e9c46f2-8a17-45d2-b6e9-0c1f2a3b4c5d",
     "contextID": "c1",
@@ -421,16 +421,21 @@ class TestInitialReviewMemoryQuery:
 # ===========================================================================
 
 def _effectiveFields(actionName: str = "update", content: str = "拟议事实") -> dict:
-    """executeAction 替身带出的生效记录（MemoryActionResult.fields）。"""
+    """applyApprovedAction 替身带出的生效记录（MemoryActionResult.fields）。"""
     return {
         "action": actionName, "scopeType": "user", "scopeID": _OPS_ID, "memoryID": 7,
         "content": content, "tags": ["标签"], "priority": 1, "mode": "contextual", "retrievalHint": "",
     }
 
 
+# 批准入口的执行替身所在：handler 经 approveMemoryReview 调用它，patch 在 actions 这一层
+_APPLY_TARGET = "utils.llm.review.actions.applyApprovedAction"
+
+
 class TestMemoryReviewConflict:
 
     async def test_failed_approval_refreshes_and_keeps_review(self, mockContext, mockUpdate):
+        """targetChanged：目标刷成当前状态，审核项留着让人核对后再批准。"""
         key = _seedMemoryReviewEntry(mockContext.bot_data, forkOf=_MEMORY_FORK)
         query = _makeMemoryReviewQuery("approve")
         mockUpdate.callback_query = query
@@ -443,28 +448,23 @@ class TestMemoryReviewConflict:
         with (
             patch("handlers.llmReview.hasPermission", return_value=True),
             patch(
-                "handlers.llmReview.executeAction",
+                _APPLY_TARGET,
                 new_callable=AsyncMock,
-                return_value=MemoryActionResult(success=False),
+                return_value=MemoryActionResult(success=False, reason="targetChanged"),
             ) as mockExecute,
             patch(
-                "handlers.llmReview.refreshMemoryReviewItem",
+                "utils.llm.review.actions.buildMemoryActionReviewPayload",
                 new_callable=AsyncMock,
-                return_value=True,
-            ) as mockRefresh,
-            patch("handlers.llmReview.logAction", new_callable=AsyncMock),
+                return_value=refreshedAction,
+            ),
+            patch("handlers.llmReview.logAction", new_callable=AsyncMock) as mockLog,
         ):
-            async def _refresh(reviewData):
-                reviewData["action"] = refreshedAction
-                return True
-
-            mockRefresh.side_effect = _refresh
             await handleMemoryReviewCallback(mockUpdate, mockContext)
 
-        assert mockExecute.await_args.kwargs["actionContext"] == MemoryActionContext(
-            chatID=_CHAT_ID,
-            userID=_OPS_ID,
-        )
+        assert mockExecute.await_args.kwargs == {
+            "expectedState": "old-state",
+            "actionContext": MemoryActionContext(chatID=_CHAT_ID, userID=_OPS_ID),
+        }
 
         assert key in mockContext.bot_data
         assert mockContext.bot_data[key]["action"]["targetState"] == "new-state"
@@ -474,6 +474,31 @@ class TestMemoryReviewConflict:
         # 冲突刷新后的卡片仍带任务行
         assert f"任务 {_MEMORY_FORK['taskID']}" in editCall.args[0]
         assert editCall.kwargs.get("reply_markup") is not None
+        assert any("reason=targetChanged" in str(call.args) for call in mockLog.await_args_list)
+
+    async def test_unrecoverable_failure_discards_review(self, mockContext, mockUpdate):
+        """validation：目标不可用也没法重新确认——摘掉审核项、去掉批准按钮，免得再点再失败。"""
+        key = _seedMemoryReviewEntry(mockContext.bot_data)
+        query = _makeMemoryReviewQuery("approve")
+        mockUpdate.callback_query = query
+
+        with (
+            patch("handlers.llmReview.hasPermission", return_value=True),
+            patch(
+                _APPLY_TARGET,
+                new_callable=AsyncMock,
+                return_value=MemoryActionResult(success=False, reason="validation"),
+            ),
+            patch("handlers.llmReview.logAction", new_callable=AsyncMock) as mockLog,
+        ):
+            await handleMemoryReviewCallback(mockUpdate, mockContext)
+
+        assert key not in mockContext.bot_data
+        assert f"llm_editidx_{_REVIEW_MSG_ID}" not in mockContext.bot_data
+        editCall = query.message.edit_text.await_args
+        assert "已作废" in editCall.args[0]
+        assert editCall.kwargs.get("reply_markup") is None
+        assert any("reason=validation" in str(call.args) for call in mockLog.await_args_list)
 
     async def test_successful_approval_removes_review(self, mockContext, mockUpdate):
         key = _seedMemoryReviewEntry(mockContext.bot_data, targetState="current-state")
@@ -483,7 +508,7 @@ class TestMemoryReviewConflict:
         with (
             patch("handlers.llmReview.hasPermission", return_value=True),
             patch(
-                "handlers.llmReview.executeAction",
+                _APPLY_TARGET,
                 new_callable=AsyncMock,
                 return_value=MemoryActionResult(success=True, fields=_effectiveFields()),
             ) as mockExecute,
@@ -491,10 +516,10 @@ class TestMemoryReviewConflict:
         ):
             await handleMemoryReviewCallback(mockUpdate, mockContext)
 
-        assert mockExecute.await_args.kwargs["actionContext"] == MemoryActionContext(
-            chatID=_CHAT_ID,
-            userID=_OPS_ID,
-        )
+        assert mockExecute.await_args.kwargs == {
+            "expectedState": "current-state",
+            "actionContext": MemoryActionContext(chatID=_CHAT_ID, userID=_OPS_ID),
+        }
 
         assert key not in mockContext.bot_data
         assert f"llm_editidx_{_REVIEW_MSG_ID}" not in mockContext.bot_data
@@ -518,7 +543,7 @@ class TestMemoryReviewResultCard:
 
         with (
             patch("handlers.llmReview.hasPermission", return_value=True),
-            patch("handlers.llmReview.executeAction", new_callable=AsyncMock, return_value=result),
+            patch(_APPLY_TARGET, new_callable=AsyncMock, return_value=result),
             patch("handlers.llmReview.logAction", new_callable=AsyncMock),
         ):
             await handleMemoryReviewCallback(mockUpdate, mockContext)
@@ -584,18 +609,18 @@ class TestMemoryReviewResultCard:
         with (
             patch("handlers.llmReview.hasPermission", return_value=True),
             patch(
-                "handlers.llmReview.executeAction",
+                _APPLY_TARGET,
                 new_callable=AsyncMock,
                 return_value=MemoryActionResult(
                     True, dict(_effectiveFields("add", "新事实"), memoryID=123),
                 ),
             ),
-            patch("handlers.llmReview.logAction", new_callable=AsyncMock) as mockLog,
+            patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
         ):
             await handleMemoryReviewCallback(mockUpdate, mockContext)
 
-        successLog = next(call for call in mockLog.await_args_list if "审核通过 (成功)" in str(call.args))
-        assert "id=123" in successLog.args[2]
+        successLog = next(call for call in mockLog.await_args_list if "记忆操作 add 成功" in str(call.args))
+        assert "id=#123" in successLog.args[2]
 
     async def test_result_card_edit_failure_leaves_no_approvable_entry(self, mockContext, mockUpdate):
         """写入生效后改写卡片失败：审核项已经摘掉，再点批准不会重复写入。"""
@@ -607,17 +632,17 @@ class TestMemoryReviewResultCard:
         with (
             patch("handlers.llmReview.hasPermission", return_value=True),
             patch(
-                "handlers.llmReview.executeAction",
+                _APPLY_TARGET,
                 new_callable=AsyncMock,
                 return_value=MemoryActionResult(True, _effectiveFields("add", "新事实")),
             ),
-            patch("handlers.llmReview.logAction", new_callable=AsyncMock) as mockLog,
+            patch("utils.llm.review.actions.logAction", new_callable=AsyncMock) as mockLog,
         ):
             await handleMemoryReviewCallback(mockUpdate, mockContext)
 
         assert key not in mockContext.bot_data
         assert f"llm_editidx_{_REVIEW_MSG_ID}" not in mockContext.bot_data
-        assert any("审核通过 (成功)" in str(call.args) for call in mockLog.await_args_list)
+        assert any("记忆操作 add 成功" in str(call.args) for call in mockLog.await_args_list)
 
 
 class TestMemoryReviewEdit:

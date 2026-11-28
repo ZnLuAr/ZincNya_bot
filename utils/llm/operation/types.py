@@ -73,6 +73,55 @@ class Operation:
     modelCall: int = 0
 
 
+# ForkRef 与 bot_data / 票据之间往返用的键
+_FORK_REF_KEYS = ("taskID", "contextID", "operationIndex", "modelCall")
+
+
+@dataclass(frozen=True)
+class ForkRef:
+    """
+    指向「产生这条待审内容的那个操作」：审核项、工具审批票据都靠它找回操作记录
+    （分叉重试、写回执、恢复 reaction），卡片上的任务行也从它还原。
+
+    审核项要跨重启存进 bot_data，所以进出都用 dict（toDict / fromDict）；
+    四个键缺一不可，缺了就是损坏的条目，fromDict 直接拒绝。
+    """
+
+    taskID: str
+    contextID: str
+    operationIndex: int
+    modelCall: int
+
+    @classmethod
+    def of(cls, task: "TaskInfo", operation: "Operation") -> "ForkRef":
+        return cls(
+            taskID=task.taskID,
+            contextID=task.contextID,
+            operationIndex=operation.index,
+            modelCall=operation.modelCall,
+        )
+
+    def toDict(self) -> dict:
+        return {
+            "taskID": self.taskID,
+            "contextID": self.contextID,
+            "operationIndex": self.operationIndex,
+            "modelCall": self.modelCall,
+        }
+
+    @classmethod
+    def fromDict(cls, data) -> "ForkRef | None":
+        """从 bot_data 读回；不是完整定位（旧条目、损坏条目）时返回 None。"""
+        if not isinstance(data, dict) or any(key not in data for key in _FORK_REF_KEYS):
+            return None
+        return cls(
+            taskID=data["taskID"],
+            contextID=data["contextID"],
+            operationIndex=data["operationIndex"],
+            modelCall=data["modelCall"],
+        )
+
+
 @dataclass(frozen=True, kw_only=True)
 class OperationResult:
     """

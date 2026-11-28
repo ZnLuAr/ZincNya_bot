@@ -1,6 +1,6 @@
 # LLM Memory 系统文档
 
-> 最后更新：2026-11-27
+> 最后更新：2026-11-28
 > 
 > 我的记忆已经大于我的力量了……！（雾
 > 模型要是能有 1B 上下文的话……就可以力大砖飞不用搞这么复杂了……💦
@@ -515,7 +515,7 @@ Memory 检索分两种模式：**Legacy**（默认，按 priority 配额）和 *
 
 ### 执行与验证
 
-审核通过后，`action.py:executeAction` 执行写入：
+执行入口按「谁批准的」分开：`action.py:applyApprovedAction` 是管理员批准后的执行，必须带上审核时保存的目标快照 `expectedState`；`action.py:autoExecuteAction` 是自动批准路径，策略要求人工审核的操作在这里直接失败。两个入口共用同一套步骤：
 
 1. **Scope 校验：** 检查 chat/user scope 是否在当前请求的上下文内（防止跨群写入）
 2. **字段验证：** `priority` 必须 0-3，`mode` 必须 `contextual`/`pinned`
@@ -524,7 +524,7 @@ Memory 检索分两种模式：**Legacy**（默认，按 priority 配额）和 *
 5. **读回记录：** add / update 写入后按 ID 读回生效的记录，delete 保留删除前的目标快照
 6. **日志记录：** 操作结果写入系统日志
 
-执行结果不是单纯的 bool：`executeAction` 交回 `MemoryActionResult`，`success` 说明是否生效，`fields` 是上一步读回的记录状态（写入成功但读不回记录时为 `None`，`success` 仍是 `True`——写入已经生效，不能报成失败）。Telegram 结果卡展示的就是这份 `fields`。
+执行结果不是单纯的 bool：交回的 `MemoryActionResult` 里 `success` 说明是否生效，`fields` 是上一步读回的记录状态（写入成功但读不回记录时为 `None`，`success` 仍是 `True`——写入已经生效，不能报成失败），失败时 `reason` 给出原因码——`validation`（校验不过或目标不存在）、`approvalRequired`（自动路径撞上需要人工审核的策略）、`writeFailed`（数据库写入失败）、`targetChanged`（guard 比对发现目标已被改过）。Telegram 结果卡展示的就是这份 `fields`。
 
 ### Hint 失效规则
 
@@ -692,7 +692,7 @@ from utils.llm.memory.action import (
     MemoryAction,
     MemoryActionContext,
     MemoryActionResult,
-    executeAction,
+    applyApprovedAction,
     validateAction,
 )
 
@@ -711,10 +711,15 @@ context = MemoryActionContext(chatID=-1001234567890, userID=123456789)
 # 验证（不执行）：通过返回 None，否则返回给模型看的原因
 error = await validateAction(action, actionContext=context)
 
-# 执行（已审核通过）；fields 是读回的记录，键名沿用审核项里 action 的字段
-result: MemoryActionResult = await executeAction(action, humanApproved=True, actionContext=context)
+# 管理员批准后执行；expectedState 是审核时保存的目标快照（update / delete 才有意义），
+# fields 是读回的记录，键名沿用审核项里 action 的字段
+result: MemoryActionResult = await applyApprovedAction(
+    action, expectedState=snapshot, actionContext=context,
+)
 if result.success and result.fields:
     print(result.fields["memoryID"], result.fields["content"])
+elif not result.success:
+    print(result.reason)   # validation / writeFailed / targetChanged
 ```
 
 ---

@@ -49,6 +49,7 @@ from .database import (
     normalizeMemoryMode,
     normalizeRetrievalHint,
     updateMemory,
+    MemoryWriteConflict,
     MEMORY_MODE_CONTEXTUAL,
     MEMORY_MODE_PINNED,
     MEMORY_SCOPE_CHAT,
@@ -149,20 +150,25 @@ class MemoryAction:
 @dataclass(frozen=True)
 class MemoryActionResult:
     """
-    `executeAction` 的结果：是否生效，以及生效（删除操作则是删除前）的记录状态。
+    记忆操作执行的结果：是否生效，以及生效（删除操作则是删除前）的记录状态。
 
     `fields` 用审核项 action 的键，供审核结果卡直接展示。add / update 在写入
     后读回记录，update 只提交部分字段时这里就是合并后的完整状态；delete
     带出删除前的目标快照。写入成功但读回失败时 `fields` 为 None：写入已经
-    生效，不能报成失败。
+    生效，不能报成失败。失败结果见 `reason`。
     """
 
     success: bool
     fields: Optional[dict] = None
+    # 失败原因码；成功时为 None
+    reason: Optional[str] = None
 
 
-# 失败路径共用的结果：失败不附带记录状态
-_FAILED = MemoryActionResult(success=False)
+# 失败结果按原因码复用：失败不附带记录状态
+_FAILED_VALIDATION = MemoryActionResult(success=False, reason="validation")
+_FAILED_APPROVAL = MemoryActionResult(success=False, reason="approvalRequired")
+_FAILED_WRITE = MemoryActionResult(success=False, reason="writeFailed")
+_FAILED_CONFLICT = MemoryActionResult(success=False, reason="targetChanged")
 
 
 
@@ -454,12 +460,12 @@ async def requiresHumanReview(
         target = await getMemoryByID(action.memoryID)
 
     # 目标读不到时采取保守策略：正常审核编排会在此前的 validateAction
-    # 阶段丢弃它，但直接调用 executeAction 也不能因缺少快照而自动写入。
+    # 阶段丢弃它，但直接调用 autoExecuteAction 也不能因缺少快照而自动写入。
     if target is None:
         return True
     targetMode = target.get("mode", MEMORY_MODE_CONTEXTUAL)
     # 未知 mode 无法证明是普通 contextual；自动路径必须停下，交给人工或
-    # 管理员先修复数据。正常 executeAction 还会在 validateAction 再次拒绝它。
+    # 管理员先修复数据。autoExecuteAction 还会在 validateAction 再次拒绝它。
     if targetMode not in (MEMORY_MODE_CONTEXTUAL, MEMORY_MODE_PINNED):
         return True
     if targetMode == MEMORY_MODE_PINNED:
@@ -505,21 +511,36 @@ async def _readBackFields(action: MemoryAction, memoryID: int) -> Optional[dict]
 
 
 
-async def executeAction(
+async def applyApprovedAction(
     action: MemoryAction,
     *,
-    humanApproved: bool = False,
-    expectedState: Optional[str] = None,
+    expectedState: str,
     actionContext: MemoryActionContext | None = None,
 ) -> MemoryActionResult:
-    """校验并执行模型申请的 memory 操作。
+    """执行管理员已批准的操作；`expectedState` 是审核时保存的目标快照。
 
-    非 global contextual 或涉及 pinned 的操作只接受 `humanApproved=True`；
-    update/delete 总是通过 `MemoryWriteGuard` 绑定执行前状态，人工批准还
-    必须带审核卡保存的 `expectedState`，防止旧审核覆盖新数据。scope 授权
-    在这里再次校验，因为审核队列和自动执行之间可能经过较长时间，不能只
-    相信入队时的结果。
+    快照是必填的：批准与执行之间可能隔了很久，没有快照就无法发现目标已被改过。
     """
+    return await _run(action, approved=True, expectedState=expectedState, actionContext=actionContext)
+
+
+async def autoExecuteAction(
+    action: MemoryAction,
+    *,
+    actionContext: MemoryActionContext | None = None,
+) -> MemoryActionResult:
+    """按自动批准策略尝试执行；策略要求人工审核的操作在这里失败。"""
+    return await _run(action, approved=False, expectedState=None, actionContext=actionContext)
+
+
+async def _run(
+    action: MemoryAction,
+    *,
+    approved: bool,
+    expectedState: Optional[str],
+    actionContext: MemoryActionContext | None,
+) -> MemoryActionResult:
+    """校验并执行；`approved` 决定策略门禁，update/delete 总是经 MemoryWriteGuard 绑定执行前状态。"""
     validationError = await validateAction(
         action,
         actionContext=actionContext,
@@ -530,20 +551,20 @@ async def executeAction(
             f"action={action.action}, reason=validation",
             LogLevel.WARNING,
         )
-        return _FAILED
+        return _FAILED_VALIDATION
 
     if action.action == "add":
         # validateAction 已检查过 scope；在真正写入前保留同一授权上下文，
-        # 让所有执行入口（自动执行、console、Telegram 审核）共享一套边界。
-        # 这是最后一道写入门禁：即使调用方绕过 review 编排直接调用本函数，
-        # chat/user 或 pinned action 也不能凭模型输出自动落库。
-        if await requiresHumanReview(action) and not humanApproved:
+        # 让所有执行入口共享一套边界。这是最后一道写入门禁：即使调用方绕过
+        # 审核编排直接调用本函数，chat/user 或 pinned action 也不能凭模型输出
+        # 自动落库。
+        if not approved and await requiresHumanReview(action):
             await logSystemEvent(
                 "LLM memory 需要人工审核的操作被拒绝",
-                "action=add, reason=humanApprovalRequired",
+                f"action=add, reason={_FAILED_APPROVAL.reason}",
                 LogLevel.WARNING,
             )
-            return _FAILED
+            return _FAILED_APPROVAL
         memoryID = await addMemory(
             action.scopeType,
             _normalizeScopeID(action.scopeType, action.scopeID),
@@ -555,58 +576,63 @@ async def executeAction(
             retrievalHint=action.retrievalHint,
         )
         if memoryID is None:
-            return _FAILED
+            return _FAILED_WRITE
         return MemoryActionResult(True, await _readBackFields(action, memoryID))
 
     target = await getMemoryByID(action.memoryID) if action.memoryID is not None else None
     if target is None:
-        return _FAILED
+        return _FAILED_VALIDATION
 
-    protected = await requiresHumanReview(action, target)
-    if protected and not humanApproved:
-        await logSystemEvent(
-            "LLM memory 需要人工审核的操作被拒绝",
-            f"action={action.action}, id={action.memoryID}, reason=humanApprovalRequired",
-            LogLevel.WARNING,
-        )
-        return _FAILED
-    if humanApproved and expectedState is None:
-        await logSystemEvent(
-            "LLM memory 审核状态缺失",
-            f"action={action.action}, id={action.memoryID}",
-            LogLevel.WARNING,
-        )
-        return _FAILED
+    if not approved:
+        if await requiresHumanReview(action, target):
+            await logSystemEvent(
+                "LLM memory 需要人工审核的操作被拒绝",
+                f"action={action.action}, id={action.memoryID}, reason={_FAILED_APPROVAL.reason}",
+                LogLevel.WARNING,
+            )
+            return _FAILED_APPROVAL
+        # 自动路径没有审核快照：以执行前读到的状态为准，写入时仍由 guard 比对
+        guardState = buildMemoryStateFingerprint(target)
+    else:
+        guardState = expectedState
 
     # 允许执行的 global contextual inferred memory 仍使用同一状态快照，
-    # 防止模型生成到自动执行/人工批准之间发生静默覆盖；chat/user 和
-    # pinned 会先在上面的 policy gate 被拦截或转入审核。
+    # 防止模型生成到自动执行之间发生静默覆盖；chat/user 和 pinned 会先在
+    # 上面的 policy gate 被拦截或转入审核。
     guard = MemoryWriteGuard(
-        expectedState=expectedState or buildMemoryStateFingerprint(target),
+        expectedState=guardState,
         scopeType=action.scopeType,
         scopeID=_normalizeScopeID(action.scopeType, action.scopeID),
-        allowPinned=humanApproved,
+        allowPinned=approved,
     )
 
-    if action.action == "update" and action.memoryID is not None:
-        if not await updateMemory(
-            action.memoryID,
-            content=action.content,
-            tags=action.tags,
-            priority=action.priority,
-            mode=action.mode,
-            retrievalHint=action.retrievalHint,
-            guard=guard,
-        ):
-            return _FAILED
+    if action.action == "update":
+        try:
+            written = await updateMemory(
+                action.memoryID,
+                content=action.content,
+                tags=action.tags,
+                priority=action.priority,
+                mode=action.mode,
+                retrievalHint=action.retrievalHint,
+                guard=guard,
+            )
+        except MemoryWriteConflict:
+            return _FAILED_CONFLICT
+        if not written:
+            return _FAILED_WRITE
         return MemoryActionResult(True, await _readBackFields(action, action.memoryID))
 
-    if action.action == "delete" and action.memoryID is not None:
-        if not await deleteMemory(action.memoryID, guard=guard):
-            return _FAILED
+    if action.action == "delete":
+        try:
+            written = await deleteMemory(action.memoryID, guard=guard)
+        except MemoryWriteConflict:
+            return _FAILED_CONFLICT
+        if not written:
+            return _FAILED_WRITE
         return MemoryActionResult(True, _fieldsFromRecord(action, target))
 
-    return _FAILED
+    return _FAILED_VALIDATION
 
 
 

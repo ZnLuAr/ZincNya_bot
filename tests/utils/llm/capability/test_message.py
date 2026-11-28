@@ -393,13 +393,14 @@ async def test_sendingMessageCapabilityHandsRequestToDeliverMessage(monkeypatch)
 
     result = await capability.handle(_messageOperation("  你好喵  ", chat_id="999"), _task())
 
-    # 送到哪里、给谁审核都取自构造时的请求与设置；模型参数里只用 text
+    # 送到哪里、给谁审核都取自构造时的请求与设置；模型参数里只用 text；
+    # 任务定位（产生这条发言的操作 + 分叉来源）原样交给 deliverMessage，渲染不在这里
     assert result is delivered
     deliver.assert_awaited_once_with(
         "你好喵", request=request, bot=bot, botData=botData, autoMode="off", opsList=opsList,
-        progressLine="任务 t1\n模型调用 1/16 次 · 操作 #1",
         forkOf={"taskID": "t1", "contextID": "", "operationIndex": 1, "modelCall": 1},
-        sourceLine="",
+        sourceTaskID="",
+        sourceOperationIndex=0,
     )
     assert deliver.await_args.kwargs["request"] is request
     assert deliver.await_args.kwargs["botData"] is botData

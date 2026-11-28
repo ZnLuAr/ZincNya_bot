@@ -474,6 +474,7 @@ async def updateMemory(
     特别地，使用 tags=[] 表示显式清空所有标签（与 None=保留原标签 区分）。
     ``retrievalHint=""`` 表示显式清空；正文或 tags 改变但未给新 hint 时，
     旧 hint 会自动失效。只有真实发生更新并提交成功后才通知 runtime。
+    目标不存在或数据库异常返回 False；guard 校验不过抛 MemoryWriteConflict。
     """
     try:
         normalizedMode = normalizeMemoryMode(mode) if mode is not None else None
@@ -581,6 +582,9 @@ async def updateMemory(
             await _notifyMemoryChanged(memoryID)
         return success
 
+    except MemoryWriteConflict:
+        # guard 拒绝是调用方要处置的预期结果，不是数据库故障
+        raise
     except Exception as e:
         await logSystemEvent(
             "LLM memory 更新失败",
@@ -596,7 +600,10 @@ async def deleteMemory(
     *,
     guard: Optional[MemoryWriteGuard] = None,
 ) -> bool:
-    """删除 memory；提供 guard 时在同一事务内先校验目标快照。"""
+    """删除 memory；提供 guard 时在同一事务内先校验目标快照。
+
+    目标不存在或数据库异常返回 False；guard 校验不过抛 MemoryWriteConflict。
+    """
     try:
         def _query(conn):
             _requireMemorySchema(conn)
@@ -618,6 +625,8 @@ async def deleteMemory(
             await _notifyMemoryChanged(memoryID)
         return success
 
+    except MemoryWriteConflict:
+        raise
     except Exception as e:
         await logSystemEvent(
             "LLM memory 删除失败",

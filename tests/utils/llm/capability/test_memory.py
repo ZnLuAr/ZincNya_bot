@@ -92,7 +92,7 @@ def submitEnv(monkeypatch):
         logSystemEvent=AsyncMock(),
     )
     monkeypatch.setattr("utils.llm.capability.memory.getMemoryAutoApprove", env.autoApprove)
-    monkeypatch.setattr("utils.llm.capability.memory.executeAction", env.execute)
+    monkeypatch.setattr("utils.llm.capability.memory.autoExecuteAction", env.execute)
     monkeypatch.setattr("utils.llm.capability.memory.logAction", env.logAction)
     monkeypatch.setattr("utils.llm.capability.memory.logSystemEvent", env.logSystemEvent)
     return env
@@ -752,7 +752,6 @@ class TestSubmitMemoryAction:
         assert result == _EXECUTED_RESULT
         submitEnv.execute.assert_awaited_once_with(
             action,
-            humanApproved=False,
             actionContext=MemoryActionContext(chatID=1, userID=7),
         )
         buildPayload.assert_not_awaited()
@@ -839,7 +838,6 @@ class TestSubmitMemoryAction:
         submitEnv.execute.assert_awaited_once()
         assert submitEnv.execute.await_args.args[0] is actions[0]
         assert submitEnv.execute.await_args.kwargs == {
-            "humanApproved": False,
             "actionContext": MemoryActionContext(chatID="1", userID=1),
         }
         assert [botData[memoryReviewKey(1, msgID)]["action"]["content"] for msgID in (601, 602)] == [

@@ -24,9 +24,11 @@ from .database import (
 from .action import (
     MemoryAction,
     MemoryActionContext,
+    MemoryActionResult,
     parseActionDict,
     validateAction,
-    executeAction,
+    autoExecuteAction,
+    applyApprovedAction,
     requiresHumanReview,
     LLM_MEMORY_PRIORITY_CAP,
     LLM_MEMORY_MAX_CONTENT_LEN,

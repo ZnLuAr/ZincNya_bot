@@ -16,6 +16,7 @@ chatScreen 内的 LLM 审核命令处理（:ra/:re/:rr/:rf/:rc/:rq）与编辑�
 from utils.chatScreen.statusBar import getEditModeStatus
 
 from utils.llm.review.actions import (
+    approveMemoryReview,
     reviewCancel,
     reviewEditSubmit,
     reviewRetry,
@@ -55,10 +56,14 @@ async def handleChatScreenReviewCommand(command: str, bot, ui) -> dict | None:
 
     if command == ":ra":
         try:
-            success = await reviewSend(bot, item)
-            if not success:
-                queue.put_nowait(item)
-                ui.showStatus(" 记忆目标已刷新，请重新确认")
+            if kind == "memory":
+                approval = await approveMemoryReview(item)
+                if not approval.success and approval.needReconfirm:
+                    queue.put_nowait(item)
+                status = " 记忆操作已执行" if approval.success else f" {approval.describeFailure()}"
+                ui.showStatus(status)
+            else:
+                await reviewSend(bot, item)
         except Exception as e:
             queue.put_nowait(item)
             ui.showStatus(f" 操作失败喵：{e}")

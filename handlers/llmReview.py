@@ -19,8 +19,6 @@ Telegram 端 LLM 审核回调处理器（PTB 交互层）
       utils/llm/review/approval.py 的模块级状态里，不经 bot_data）
 """
 
-import time
-
 from telegram import Update
 from telegram.ext import ContextTypes, CallbackQueryHandler
 
@@ -28,11 +26,13 @@ from config import Permission, TG_MESSAGE_MAX_LEN
 
 from utils.core.errorDecorators import handleTelegramErrors
 from utils.llm.config import getAutoMode
+from utils.llm.operation.types import ForkRef
 from utils.llm.review.basis import takeTaskBasis
-from utils.llm.memory.action import MemoryAction, MemoryActionContext, executeAction
 from utils.llm.review.actions import (
-    refreshMemoryReviewItem,
+    approveMemoryReview,
+    cancelledReceipt,
     reviewRetry,
+    sentReceipt,
     settleTriggerReaction,
     writeReviewReceipt,
 )
@@ -229,10 +229,7 @@ async def handleReviewCallback(update: Update, context: ContextTypes.DEFAULT_TYP
         deleteReviewEntry(context.bot_data, key)
         await logAction("System", f"LLM 生成内容审核通过：{chatID}", f"原文：{reviewData['originalMsg']}", LogLevel.INFO, LogChildType.WITH_CHILD)
         await logAction("System", "", f"生成的消息：{reviewData['reply']}", LogLevel.INFO, LogChildType.LAST_CHILD)
-        await writeReviewReceipt(
-            reviewData,
-            {"outcome": "sent", "text": reviewData["reply"], "at": time.time(), "chatRowID": chatRowID},
-        )
+        await writeReviewReceipt(reviewData, sentReceipt(reviewData, chatRowID))
         await settleTriggerReaction(reviewData, context.bot)
 
     elif action == "retry":
@@ -291,7 +288,7 @@ async def handleReviewCallback(update: Update, context: ContextTypes.DEFAULT_TYP
         await safeEditMessage(query.message, "[已取消]", parse_mode="HTML")
         deleteReviewEntry(context.bot_data, key)
         await logAction("System", f"LLM 生成内容审核取消：{chatID}", f"原文：{reviewData['originalMsg']}", LogLevel.INFO, LogChildType.WITH_ONE_CHILD)
-        await writeReviewReceipt(reviewData, {"outcome": "cancelled", "at": time.time()})
+        await writeReviewReceipt(reviewData, cancelledReceipt())
         await settleTriggerReaction(reviewData, context.bot)
 
 
@@ -333,35 +330,22 @@ async def handleMemoryReviewCallback(update: Update, context: ContextTypes.DEFAU
     actionData = reviewData["action"]
 
     if action == "approve":
-        memAction = MemoryAction.fromDict(actionData)
-        # 回调里的 actionData 可被模型影响，不能用其中的 scope_id 做授权；
-        # 审核项保存的原始 chat/user 才是这次请求的可信身份边界。
-        actionContext = MemoryActionContext(
-            chatID=reviewData.get("chatID"),
-            userID=reviewData.get("userID"),
-        )
-        result = await executeAction(
-            memAction,
-            humanApproved=True,
-            expectedState=actionData.get("targetState"),
-            actionContext=actionContext,
-        )
+        approval = await approveMemoryReview(reviewData)
         progressLine, forkSourceLine = buildItemMetaLines(reviewData)
-        if not result.success:
-            refreshed = await refreshMemoryReviewItem(reviewData)
-            warning = (
-                "目标状态已变化，需要核对当前内容后再次批准"
-                if refreshed else
-                "操作不能成功执行，目标可能已删除或不再允许修改"
-            )
+        if not approval.success:
             retryText, retryMarkup = renderMemoryReviewCard(
                 reviewData["action"],
                 reviewData["originalMsg"],
                 chatID,
-                suffix=f"\n\n⚠️ {warning}",
+                suffix=f"\n\n⚠️ {approval.describeFailure()}",
                 displayBlocks=reviewData.get("displayBlocks"),
                 progressLine=progressLine, forkSourceLine=forkSourceLine,
             )
+            # needReconfirm：目标已刷成当前状态，审核项留着等人核对后再批准；
+            # 否则目标不可用，摘掉审核项并去掉批准按钮，免得再点一次再失败
+            if not approval.needReconfirm:
+                deleteReviewEntry(context.bot_data, key)
+                retryMarkup = None
             await safeEditMessage(
                 query.message,
                 retryText,
@@ -370,25 +354,18 @@ async def handleMemoryReviewCallback(update: Update, context: ContextTypes.DEFAU
             )
             await logAction(
                 "System",
-                "LLM 记忆操作需要重新确认",
-                f"action={actionData.get('action')}, scope={actionData.get('scopeType')}:{actionData.get('scopeID', '')}, id={actionData.get('memoryID')}",
+                "LLM 记忆操作批准失败",
+                f"action={actionData.get('action')}, scope={actionData.get('scopeType')}:{actionData.get('scopeID', '')}, reason={approval.reason}",
                 LogLevel.WARNING,
                 LogChildType.WITH_ONE_CHILD,
             )
             return
 
-        # 写入已经生效：先摘掉审核项再改写卡片，改写失败时也不留一张还能再点的
-        # 批准按钮（再点一次 add 会重复写入）。
+        # 先摘掉审核项再改写卡片：改写失败时也不留一张还能再点的批准按钮
+        # （再点一次 add 会重复写入）
         deleteReviewEntry(context.bot_data, key)
-        memoryID = result.fields["memoryID"] if result.fields else actionData.get("memoryID")
-        await logAction(
-            "System",
-            "LLM 记忆操作审核通过 (成功)",
-            f"action={actionData.get('action')}, scope={actionData.get('scopeType')}:{actionData.get('scopeID', '')}, id={memoryID}",
-            LogLevel.INFO, LogChildType.WITH_ONE_CHILD,
-        )
         resultText = formatMemoryResultText(
-            result.fields, actionData, reviewData["originalMsg"],
+            approval.fields, actionData, reviewData["originalMsg"],
             displayBlocks=reviewData.get("displayBlocks"),
             progressLine=progressLine, forkSourceLine=forkSourceLine,
         )
@@ -496,14 +473,14 @@ async def handleToolReviewCallback(update: Update, context: ContextTypes.DEFAULT
 
         item = {
             "request": basis.request,
-            "forkOf": {
+            "forkOf": ForkRef(
                 # 锚行可能继承自父任务（分叉任务第一批操作时锚在父任务名下），
                 # 上下文存储按行归属查档，分叉点要跟着锚行的真实归属走
-                "taskID": anchorRecord.taskID or ticket.taskID,
-                "contextID": basis.contextID,
-                "operationIndex": anchorRecord.operation.index,
-                "modelCall": anchorRecord.operation.modelCall,
-            },
+                taskID=anchorRecord.taskID or ticket.taskID,
+                contextID=basis.contextID,
+                operationIndex=anchorRecord.operation.index,
+                modelCall=anchorRecord.operation.modelCall,
+            ).toDict(),
         }
         try:
             startCards, reportProgress, finishCards = _makeStatusCardCallbacks(

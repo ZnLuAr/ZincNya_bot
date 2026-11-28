@@ -11,6 +11,7 @@ utils/command/llm/review/consoleReview.py
 import sys
 
 from utils.llm.review.actions import (
+    approveMemoryReview,
     reviewCancel,
     reviewEditSubmit,
     reviewRetry,
@@ -61,10 +62,10 @@ async def handleConsoleReview(bot):
 
     if choice in ("a", ""):
         try:
-            success = await reviewSend(bot, item)
-            if not success:
-                queue.put_nowait(item)
-                print("[审核] 记忆目标已刷新，请重新确认\n")
+            if kind == "memory":
+                await _approveMemoryFromConsole(queue, item)
+            else:
+                await reviewSend(bot, item)
         except Exception as e:
             print(f"[审核] 操作失败：{e}\n")
             queue.put_nowait(item)
@@ -86,12 +87,7 @@ async def handleConsoleReview(bot):
             try:
                 editedItem = await reviewEditSubmit(item, newText.rstrip('\n'))
                 if kind == "memory":
-                    success = await reviewSend(bot, editedItem)
-                    if success:
-                        print("[审核] 记忆操作编辑后已执行\n")
-                    else:
-                        queue.put_nowait(editedItem)
-                        print("[审核] 记忆目标已刷新，请重新确认\n")
+                    await _approveMemoryFromConsole(queue, editedItem)
                 else:
                     await reviewSend(bot, editedItem)
                     print(f"[审核] 已发送编辑内容至 {item['chatID']}\n")
@@ -156,3 +152,14 @@ async def handleConsoleReview(bot):
     else:
         print(f"[审核] 无效选项：{choice!r}\n")
         queue.put_nowait(item)
+
+
+async def _approveMemoryFromConsole(queue, item: dict) -> None:
+    """批准记忆审核项；没生效时按 MemoryApproval.needReconfirm 决定放回队列还是作废。"""
+    approval = await approveMemoryReview(item)
+    if approval.success:
+        print("[审核] 记忆操作已执行\n")
+        return
+    if approval.needReconfirm:
+        queue.put_nowait(item)
+    print(f"[审核] {approval.describeFailure()}\n")

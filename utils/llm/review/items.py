@@ -8,6 +8,10 @@ LLM 记忆操作审核。它们按审核入口存在两个地方：
       审核项带 kind 字段（"reply" / "memory"）
     - Telegram：bot_data，按审核卡的 message ID 存取，两类审核项用不同的 key 前缀；
       重启后丢失是可接受的
+
+审核项里记住「产生这条待审内容的那个操作」的字段叫 forkOf（ForkRef 的 dict 形状）：
+发卡时用 ForkRef.of(...).toDict() 构造、随审核项保存；读的一方一律走 getForkRef(item)，
+它把缺键的损坏条目与旧条目一样归为 None，不要直接对 item["forkOf"] 下标取值。
 """
 
 import time
@@ -15,7 +19,7 @@ import time
 from config import LLM_REVIEW_TTL_SECONDS
 
 from utils.llm.models import DisplayBlocks, TaskRequest
-from utils.llm.operation.types import Operation, TaskInfo
+from utils.llm.operation.types import ForkRef
 from utils.llm.state import getReviewQueue
 
 
@@ -68,14 +72,9 @@ def peekReviewHint() -> str | None:
     return _formatReviewHint(getReviewQueue()._queue[0])
 
 
-def makeForkRef(task: TaskInfo, operation: Operation) -> dict:
-    """组装审核项的分叉定位：指向产生这条待审内容的任务与操作。"""
-    return {
-        "taskID": task.taskID,
-        "contextID": task.contextID,
-        "operationIndex": operation.index,
-        "modelCall": operation.modelCall,
-    }
+def getForkRef(item: dict) -> ForkRef | None:
+    """取审核项的任务定位；旧条目（升级前发出）或条目损坏时为 None。"""
+    return ForkRef.fromDict(item.get("forkOf"))
 
 
 def makeReplyReviewItem(
@@ -194,7 +193,7 @@ def addMemoryReviewItem(
         opsID: 审核通知发送给哪个 ops
         userID: 触发用户 ID
         displayBlocks: 审核卡结构化展示块（console/chatScreen 路径恒为 None，见 capability/memory.py 的 submitMemoryAction）
-        forkOf: 产生该操作的任务定位（makeForkRef 的结果）
+        forkOf: 产生该操作的任务定位（ForkRef.toDict 的产出）
         sourceTaskID / sourceOperationIndex: 分叉重试时原任务的定位
     """
     getReviewQueue().put_nowait(makeMemoryReviewItem(
@@ -255,8 +254,8 @@ def canEditReviewItem(item: dict) -> bool:
 
 
 def canRetryReviewItem(item: dict) -> bool:
-    """判断审核项是否可重试：只有带分叉定位（forkOf）的回复项可分叉。"""
-    return item.get("kind", "reply") == "reply" and bool(item.get("forkOf"))
+    """判断审核项是否可重试：只有带任务定位（forkOf）的回复项可分叉。"""
+    return item.get("kind", "reply") == "reply" and getForkRef(item) is not None
 
 
 

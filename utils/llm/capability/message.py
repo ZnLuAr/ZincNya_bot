@@ -22,10 +22,10 @@ from config import TG_MESSAGE_MAX_LEN
 from utils.core.logger import logAction, logSystemEvent, LogLevel, LogChildType
 from utils.llm.models import TaskRequest
 from utils.llm.operation.types import (
-    Capability, Operation, OperationResult, OperationStatus, TaskInfo,
+    Capability, ForkRef, Operation, OperationResult, OperationStatus, TaskInfo,
 )
-from utils.llm.review.cards import buildForkSourceLine, buildProgressLine, renderReviewCard
-from utils.llm.review.items import addReviewItem, makeForkRef, putReplyReview
+from utils.llm.review.cards import buildItemMetaLines, renderReviewCard
+from utils.llm.review.items import addReviewItem, putReplyReview
 from utils.telegramHelpers import sendLLMReply
 
 
@@ -102,12 +102,11 @@ def makeSendingMessageCapability(
     """发言按 autoMode 直接发送或送审的能力；参数含义见 deliverMessage。"""
 
     async def _deliver(text, operation, task) -> OperationResult:
-        progressLine = buildProgressLine(task.taskID, operation.modelCall, operation.index)
         return await deliverMessage(
             text, request=request, bot=bot, botData=botData, autoMode=autoMode, opsList=opsList,
-            progressLine=progressLine,
-            forkOf=makeForkRef(task, operation),
-            sourceLine=buildForkSourceLine(task.sourceTaskID, task.sourceOperationIndex),
+            forkOf=ForkRef.of(task, operation).toDict(),
+            sourceTaskID=task.sourceTaskID,
+            sourceOperationIndex=task.sourceOperationIndex,
         )
 
     return makeMessageCapability(_deliver)
@@ -137,9 +136,9 @@ async def deliverMessage(
     botData: dict,
     autoMode: str,
     opsList: list,
-    progressLine: str = "",
     forkOf: dict | None = None,
-    sourceLine: str = "",
+    sourceTaskID: str = "",
+    sourceOperationIndex: int = 0,
 ) -> OperationResult:
     """
     按 autoMode 直接发送或送审一条发言，交回实际结果。
@@ -150,9 +149,9 @@ async def deliverMessage(
         botData: 存放 Telegram 审核项的 bot_data
         autoMode: "on" / "off" / "console"
         opsList: 有 LLM 权限的 ops；三种模式都要求非空，入口在调用模型前已经检查过
-        progressLine: 审核卡的任务进度行（buildProgressLine 的产出；重试路径不传）
-        forkOf: 审核项的分叉定位（makeForkRef 的产出；on 模式不送审，无用途）
-        sourceLine: 审核卡的分叉来源行（buildForkSourceLine 的产出；非分叉任务为空串）
+        forkOf: 产生这条发言的操作定位（ForkRef 的 dict 形状）；随审核项保存，
+            审核卡的任务进度行从它还原；on 模式不送审，无用途
+        sourceTaskID / sourceOperationIndex: 分叉重试时原任务的定位，非分叉任务留默认
 
     Telegram 明确拒绝（BadRequest / Forbidden）记失败；超时记结果不确定；其余网络错误
     在 on 模式下等待后重发一次，审核模式记结果不确定。其他异常不在这里处理，
@@ -172,7 +171,7 @@ async def deliverMessage(
         elif autoMode == "off":
             await _sendReviewCards(
                 text, request=request, bot=bot, botData=botData, opsList=opsList,
-                progressLine=progressLine, forkOf=forkOf, sourceLine=sourceLine,
+                forkOf=forkOf, sourceTaskID=sourceTaskID, sourceOperationIndex=sourceOperationIndex,
             )
         else:
             await _queueForConsole(text, request=request, bot=bot, opsID=opsList[0], forkOf=forkOf)
@@ -241,7 +240,7 @@ async def _sendDirectly(text: str, *, request: TaskRequest, bot) -> int | None:
 
 async def _sendReviewCards(
     text: str, *, request: TaskRequest, bot, botData: dict, opsList: list,
-    progressLine: str = "", forkOf: dict | None = None, sourceLine: str = "",
+    forkOf: dict | None = None, sourceTaskID: str = "", sourceOperationIndex: int = 0,
 ) -> None:
     """
     off：给每位 ops 发一张审核卡。
@@ -256,7 +255,7 @@ async def _sendReviewCards(
         try:
             await _sendReviewCard(
                 text, request=request, bot=bot, botData=botData, opsID=int(opsID),
-                progressLine=progressLine, forkOf=forkOf, sourceLine=sourceLine,
+                forkOf=forkOf, sourceTaskID=sourceTaskID, sourceOperationIndex=sourceOperationIndex,
             )
             delivered += 1
         except Exception as e:
@@ -276,7 +275,7 @@ async def _sendReviewCards(
 
 async def _sendReviewCard(
     text: str, *, request: TaskRequest, bot, botData: dict, opsID: int,
-    progressLine: str = "", forkOf: dict | None = None, sourceLine: str = "",
+    forkOf: dict | None = None, sourceTaskID: str = "", sourceOperationIndex: int = 0,
 ) -> None:
     """给一位 ops 发审核卡（带 inline keyboard），并把审核项存进 bot_data。"""
     origin = request.origin
@@ -284,6 +283,9 @@ async def _sendReviewCard(
     displayBlocks = request.displayBlocks
 
     # 一次发送带 keyboard（callback_data 不含 msgID，无需先发再改）
+    progressLine, sourceLine = buildItemMetaLines({
+        "forkOf": forkOf, "sourceTaskID": sourceTaskID, "sourceOperationIndex": sourceOperationIndex,
+    })
     cardText, markup = renderReviewCard(
         originalMsg, text, origin.chatID, displayBlocks=displayBlocks,
         progressLine=progressLine, forkSourceLine=sourceLine,
