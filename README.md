@@ -497,6 +497,8 @@ python scripts/test.py --cov
 python scripts/test.py --fast
 ```
 
+推送到 main / dev 和每个 PR 还会由 GitHub Actions 自动跑一遍（`.github/workflows/ci.yml`）：在 Python 3.11 下编译全部代码、`module.py validate` / `scan`、全部测试。生产用的是 3.11，本地如果是 3.13，像 f-string 里用同引号这种只在 3.11 报错的语法问题只会在 CI 里暴露。
+
 测试体系的细节就写在 [tests/README.md](tests/README.md) 里。
 
 ---

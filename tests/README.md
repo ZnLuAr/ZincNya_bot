@@ -27,6 +27,8 @@ python scripts/test.py --cov
 python scripts/test.py --fast
 ```
 
+CI（`.github/workflows/ci.yml`）在推送到 main / dev 和每个 PR 时于 Python 3.11 下跑全部测试，环境里只有一个占位的 `BOT_TOKEN`，没有 `.env` 和 `data/` 运行态文件——测试不要依赖这两样，需要密钥或数据文件的用 `tmp_path` 自己造。
+
 ---
 
 ### 目录结构
