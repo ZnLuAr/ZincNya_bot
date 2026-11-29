@@ -249,7 +249,7 @@ def cmdShow(moduleName):
 
 
 def cmdValidate():
-    """验证所有模块的文件是否存在"""
+    """验证所有模块的文件是否存在，返回是否全部存在（缺失时 CLI 退出码为 1）"""
     from utils.moduleManager import getAllModules
 
     allModules = getAllModules()
@@ -287,10 +287,11 @@ def cmdValidate():
         printColor(Color.GREEN, "\n[OK] 所有模块文件完整\n")
     else:
         printColor(Color.RED, "\n- 发现缺失文件\n")
+    return not hasError
 
 
 def cmdScan():
-    """扫描 handlers/ / utils/ / tests/ 目录，查找未被管理的文件"""
+    """扫描 handlers/ / utils/ / tests/ 目录，查找未被管理的文件，返回是否全部已登记（有漏登记时 CLI 退出码为 1）"""
     from utils.moduleManager import getAllModules
 
     allModules = getAllModules()
@@ -365,6 +366,7 @@ def cmdScan():
         printColor(Color.YELLOW, "\n提示：这些文件未在 modulesRegistry.py 中注册\n")
     else:
         printColor(Color.GREEN, "[OK] 所有文件都已被管理\n")
+    return not (unmanagedHandlers or unmanagedUtils or unmanagedTests)
 
 
 def installFromGitHub(repoUrl, branch=None, withTests=False):
@@ -732,10 +734,10 @@ def main():
     elif args.command == "show":
         cmdShow(args.name)
     elif args.command == "validate":
-        cmdValidate()
+        return 0 if cmdValidate() else 1
     elif args.command == "scan":
-        cmdScan()
+        return 0 if cmdScan() else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

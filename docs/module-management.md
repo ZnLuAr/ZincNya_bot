@@ -122,8 +122,8 @@ enable <name>        # 启用模块
 disable <name>       # 禁用模块
 install <name_or_url> [--with-tests] [--branch <branch>]  # 按模块名或 GitHub URL 安装（默认不装测试文件）
 uninstall <name>     # 卸载模块（详见下文）
-validate             # 检查所有模块的文件是否完整（files + testFiles；data/*.json 属运行时本地状态，允许初始不存在，跳过检查）
-scan                 # 找出未被任何模块管理的 handler / utils / tests 文件
+validate             # 检查所有模块的文件是否完整（files + testFiles；data/*.json 属运行时本地状态，允许初始不存在，跳过检查）；有缺失时退出码为 1，CI 据此判断
+scan                 # 找出未被任何模块管理的 handler / utils / tests 文件；有漏登记时退出码为 1
 ```
 
 ### uninstall 的几种模式

@@ -64,6 +64,11 @@ class TestModuleRegistry(unittest.TestCase):
             # files（运行必需）+ testFiles（可选测试）一并校验存在性
             allFiles = metadata.get("files", []) + metadata.get("testFiles", [])
             for filePath in allFiles:
+                # data/*.json 是运行时生成的本地状态（如 afcTools.json），干净检出时可以不存在，
+                # 与 cmdValidate 的跳过规则一致
+                normalized = filePath.replace("\\", "/")
+                if normalized.startswith("data/") and normalized.endswith(".json"):
+                    continue
                 fullPath = os.path.join(PROJECT_ROOT, filePath)
                 with self.subTest(module=moduleId, file=filePath):
                     self.assertTrue(
@@ -229,6 +234,37 @@ class TestModuleCLI(unittest.TestCase):
             env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
         self.assertEqual(result.returncode, 0)
+
+    def test_cli_scan_command(self):
+        """测试 scan 命令：仓库里没有漏登记的文件时退出码为 0"""
+        import subprocess
+        result = subprocess.run(
+            [sys.executable, "scripts/module.py", "scan"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        )
+        self.assertEqual(result.returncode, 0)
+
+    def test_cli_validate_exits_nonzero_on_missing_file(self):
+        """validate 发现缺失文件时 main 返回 1，CI 靠退出码判断"""
+        from scripts import module
+        fakeRegistry = {
+            "fake": {"metadata": {"name": "fake", "files": ["handlers/__missing__.py"], "testFiles": []}},
+        }
+        with patch("utils.moduleManager.getAllModules", return_value=fakeRegistry), \
+             patch.object(sys, "argv", ["module.py", "validate"]):
+            self.assertEqual(module.main(), 1)
+
+    def test_cli_scan_exits_nonzero_on_unmanaged_file(self):
+        """scan 发现未登记文件时 main 返回 1（注册表为空，handlers/ 下任何文件都算未登记）"""
+        from scripts import module
+        with patch("utils.moduleManager.getAllModules", return_value={}), \
+             patch.object(sys, "argv", ["module.py", "scan"]):
+            self.assertEqual(module.main(), 1)
 
     def test_module_id_validation(self):
         """测试模块 ID 格式校验"""
