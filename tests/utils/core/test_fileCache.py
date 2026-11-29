@@ -7,6 +7,7 @@ CachedFile（utils/core/fileCache.py）缓存行为：TTL 过期 / 文件外部�
 """
 
 import json
+import os
 import time
 
 import pytest
@@ -73,6 +74,9 @@ class TestMtimeInvalidation:
         cache, p = _makeCache(tmp_path, ttl=60)
         assert cache.get() == {"v": 1}
         p.write_text(json.dumps({"v": 99}), encoding="utf-8")
+        # 两次写入可能落在同一个文件系统时间戳刻度里，显式把 mtime 拨后一秒
+        later = p.stat().st_mtime + 1
+        os.utime(p, (later, later))
         assert cache.get() == {"v": 99}
 
 

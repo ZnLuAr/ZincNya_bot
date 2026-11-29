@@ -624,6 +624,8 @@ def test_retrievalSmokeFixtureExercisesBudgetScopeAndEmptyQueryPaths():
         casesByID["pinned-budget"],
         "hybrid",
         thresholds,
+        # 预算显式给定，不随生产常量变化：5041 的行 77 字符放得进，5042 的行 557 字符放不进
+        pinnedMaxChars=300,
         channelScores={
             "semanticCurrent": {5043: 0.95},
             "semanticAssisted": {},
@@ -663,6 +665,7 @@ def test_retrievalSmokeFixtureExercisesBudgetScopeAndEmptyQueryPaths():
 
     assert budgetResult["pinnedIDs"] == [5041]
     assert budgetResult["contextualIDs"] == [5043]
+    assert budgetResult["diagnostics"]["pinnedBudgetDropped"] == 1
     assert emptyResult["pinnedIDs"] == [5051]
     assert emptyResult["contextualIDs"] == []
     assert scopeResult["contextualIDs"] == [5061]

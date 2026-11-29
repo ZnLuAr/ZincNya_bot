@@ -739,7 +739,7 @@ def test_dbeditor_import_rejects_bad_table_name(tmp_path):
         edit_data.DBEditor.import_from_json(db, data)
 
 
-def test_dbeditor_import_rejects_unknown_column(tmp_path):
+def test_dbeditor_import_rejects_unknown_column(tmp_path, dbeditorKey):
     """记录里出现 schema 之外的列名应被拒绝（防止恶意 key 注入 SQL）
 
     列名来自不可信 JSON 且会被直接拼进 INSERT/UPDATE 语句。
@@ -763,7 +763,7 @@ def test_dbeditor_import_rejects_unknown_column(tmp_path):
     assert count == 1
 
 
-def test_dbeditor_import_unknown_column_blocked_even_dry_run(tmp_path):
+def test_dbeditor_import_unknown_column_blocked_even_dry_run(tmp_path, dbeditorKey):
     """dry_run 下同样要拒绝未知列名（校验先于任何 SQL 生成）"""
     db = tmp_path / "mem.db"
     _make_single_table_db(db)

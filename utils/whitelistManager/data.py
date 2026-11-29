@@ -120,9 +120,11 @@ async def handleStart(update , context):
     if not whetherAuthorizedUser(userID):
         # 冷却期内不重复通知 operator（防止刷 /start 轰炸）
         now = time.monotonic()
-        lastTime = _lastNotifyTime.get(userID, 0)
+        lastTime = _lastNotifyTime.get(userID)
 
-        if now - lastTime > WHITELIST_NOTIFY_COOLDOWN:
+        # 没有记录就是没通知过，不能拿 0 当「上次通知时间」：time.monotonic() 是开机以来的秒数，
+        # bot 在开机不足一个冷却周期内启动时，0 会被当成刚通知过，通知发不出去
+        if lastTime is None or now - lastTime > WHITELIST_NOTIFY_COOLDOWN:
             # 清理过期条目（语义上等同于"从未记录"，删除后若再触发会正确重新通知）
             expired = [k for k, t in _lastNotifyTime.items() if now - t > WHITELIST_NOTIFY_COOLDOWN]
             for k in expired:
