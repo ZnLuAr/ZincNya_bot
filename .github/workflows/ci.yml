@@ -1,0 +1,51 @@
+# push 到 main / dev、以及所有 PR 时，跑一遍仓库现有的三道机械检查：3.11 语法兼容（compileall）、
+# 模块登记（module.py validate / scan）、全量测试。只读，不部署——部署是 issue #18 的二期。
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支的新推送取消旧运行
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # config.py 在 import 时要求 BOT_TOKEN 存在；测试不连 Telegram，占位即可
+      BOT_TOKEN: 0000000000:CI_PLACEHOLDER_TOKEN
+    steps:
+      # 后面的步骤不需要 git 访问，不让 checkout 把 GITHUB_TOKEN 留在仓库的 .git/config 里
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # 生产是 3.11、本地开发多用 3.13：只在 3.11 报错的语法问题（如 f-string 内同引号）只在这一路暴露
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+
+      - name: 安装依赖
+        run: pip install -r requirements/all.txt -r requirements/dev.txt
+
+      - name: 编译检查
+        run: python -m compileall -q .
+
+      - name: 模块登记检查
+        run: |
+          python scripts/module.py validate
+          python scripts/module.py scan
+
+      - name: 测试
+        run: python scripts/test.py
