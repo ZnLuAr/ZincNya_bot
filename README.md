@@ -398,7 +398,7 @@ python scripts/module.py show llm
 python scripts/module.py enable todos
 python scripts/module.py disable stickers
 
-# 校验模块文件完整性
+# 校验模块文件完整性（有缺失时退出码为 1，CI 靠它判断）
 python scripts/module.py validate
 
 # 从名称或 GitHub URL 安装（--branch 指定分支）
@@ -407,7 +407,7 @@ python scripts/module.py install <name_or_url>
 # 卸载（-s 仅删独占文件保留配置，-f 强制删除）
 python scripts/module.py uninstall <name>
 
-# 扫描尚未注册的模块文件
+# 扫描尚未注册的模块文件（有漏登记时退出码为 1）
 python scripts/module.py scan
 ```
 
