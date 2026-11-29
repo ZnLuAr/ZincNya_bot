@@ -307,6 +307,30 @@ async def test_handle_start_unauthorized_first_time():
 
 
 @pytest.mark.asyncio
+async def test_handle_start_unauthorized_short_uptime():
+    """未授权用户（开机不足一个冷却周期：没有记录不能被当成刚通知过）"""
+    mockUpdate = MagicMock()
+    mockUpdate.effective_user.id = 999
+    mockUpdate.effective_user.username = "stranger"
+    mockUpdate.effective_user.first_name = "Stranger"
+    mockUpdate.effective_user.last_name = None
+
+    mockContext = MagicMock()
+    mockContext.bot.send_message = AsyncMock()
+
+    # time.monotonic() 是开机以来的秒数，刚开机的机器上会小于冷却周期，CI runner 就是这种环境
+    with patch('utils.whitelistManager.data.time.monotonic', return_value=5.0):
+        with patch('utils.whitelistManager.data.whetherAuthorizedUser', return_value=False):
+            with patch('utils.whitelistManager.data.getOperatorsWithPermission', return_value=["123"]):
+                with patch('utils.whitelistManager.data.logAction', new_callable=AsyncMock):
+                    await handleStart(mockUpdate, mockContext)
+
+                    # 应该通知 operator，并记下这次通知的时间
+                    mockContext.bot.send_message.assert_called_once()
+                    assert _lastNotifyTime["999"] == 5.0
+
+
+@pytest.mark.asyncio
 async def test_handle_start_unauthorized_cooldown():
     """未授权用户（冷却期内）"""
     # 设置最近通知时间（fixture 已清理，这里设置测试数据）
