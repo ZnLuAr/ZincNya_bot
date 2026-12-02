@@ -1,0 +1,44 @@
+# ZincNya Bot 的容器编排。构建、启动、进控制台的步骤见 README「用容器跑」一节。
+services:
+  bot:
+    build:
+      context: .
+      args:
+        # 构建机连不上 huggingface.co 时，在 .env 或环境里设成镜像站
+        HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
+    image: zincnya-bot
+    # .env 不进镜像（见 .dockerignore），BOT_TOKEN 等变量在这里注入容器
+    env_file: .env
+    environment:
+      # 日志时间戳按这个时区算（和宿主时区无关）。想要别的时区在 .env 里设 TZ
+      TZ: ${TZ:-Asia/Shanghai}
+    # .env 里的代理地址可以写 http://host.docker.internal:端口 指向宿主上的代理——
+    # 容器里的 127.0.0.1 是容器自己，不是宿主
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # 控制台是运维入口（/llm review、/send -c）。stdin_open 让 attach 进来能敲命令、detach 之后
+    # stdin 不 EOF；tty 让 Ctrl-P Ctrl-Q 能脱离 attach，Ctrl-C 只回显、到不了 bot（README 有解释）
+    stdin_open: true
+    tty: true
+    # python 直接当 PID 1 时内核会忽略它没装处理函数的 SIGTERM，docker stop 每次都要等满宽限期再
+    # SIGKILL；tini 当 PID 1 负责转发，bot 收到 SIGTERM 立即退出（和 systemd 下一样）
+    init: true
+    # 不用 unless-stopped：控制台 /shutdown 退出码是 0，会被它重新拉起来、bot 就关不掉了。
+    # 崩溃和 OOM 被杀是非 0 退出，on-failure 照样重启；docker stop 不受重启策略影响
+    restart: on-failure
+    # 对应 README 里 systemd unit 的 MemoryMax / MemoryHigh
+    mem_limit: 512m
+    mem_reservation: 400m
+    # 运行期可变状态：SQLite、JSON、.chatKey 在 data/，日志在 log/。
+    # 模型不挂卷——它烘在镜像里，和 modelManifest.json 一起换版本
+    volumes:
+      - ./data:/app/data
+      - ./log:/app/log
+    # docker logs 把 stdout 全收下来，不设上限会把盘写满（bot 自己的日志在 log/ 里按天分文件）
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # 宿主运行 compose 的用户 UID 不是 1000 时取消注释并改成实际值，否则写不进挂载目录
+    # user: "1001:1001"
