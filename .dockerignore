@@ -1,0 +1,42 @@
+# 构建上下文里不要的东西。密钥与运行期状态一律不进镜像，靠 compose.yml 挂载。
+
+# 版本控制与本机 agent 文件
+.git
+.gitignore
+.claude
+CLAUDE.md
+.github
+
+# 密钥与运行期状态
+.env
+.env.*
+data/*
+!data/.gitkeep
+!data/afcToolsBuiltin.json
+log/
+.cache/
+download/
+tmp/
+temp/
+
+# 二进制工具由镜像内的包管理器提供
+ffmpeg/*
+!ffmpeg/README.md
+7z/
+
+# 开发与测试
+tests/
+docs/
+.pytest_cache
+htmlcov
+.coverage
+coverage.xml
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.vscode/
+.idea/
+*.bak
+*.tmp

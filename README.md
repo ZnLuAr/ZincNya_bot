@@ -100,6 +100,46 @@ python bot.py
 
 这样，咱就上线了的说——
 
+### 6. 用容器跑（Linux 生产部署）
+
+不想手写 systemd unit 的话，仓库自带 `Dockerfile` 和 `compose.yml`——一个实例直接跑在容器里，重启策略和内存上限交给 Docker，数据和日志还是落在仓库目录下的 `data/` 和 `log/`，`docker compose down` 也删不掉。只管 Linux 生产形态；Windows 下的开发环境照旧直接 `python bot.py`。
+
+需要 Docker Engine 和 Compose v2。`.env` 照第 3 步建好——`compose.yml` 用 `env_file` 把它注入容器，`.env` 本身在 `.dockerignore` 里，不会烘进镜像。
+
+```bash
+docker compose up -d --build   # 首次：构建镜像并后台启动
+docker compose logs -f         # 看启动横幅和运行日志；Ctrl-C 只是退出查看，bot 不受影响
+```
+
+控制台是运维入口，`/llm review`、`/send -c` 都在这里——attach 进去就能敲：
+
+```bash
+docker compose attach bot
+```
+
+退出 attach 用 `Ctrl-P` 再 `Ctrl-Q`，bot 不受影响。另外两个按键要分清——`Ctrl-D` 等于关机：attach 会把它原样送进容器的终端，控制台读到 EOF 就按 `/shutdown` 处理，退出码 0，重启策略不会拉起来（`docker compose ps` 会看到 `Exited (0)`）；`Ctrl-C` 则打不到 bot：它只会作为 `^C` 回显在容器终端里——`init: true` 下 bot 是 tini（PID 1）的子进程、自己单独一个进程组，终端产生的 SIGINT 落不到它身上，attach 会话也还在。
+
+停、起、更新：
+
+```bash
+docker compose stop          # 发 SIGTERM，bot 立即退出（Exited (143)）；算手动停止，重启策略不管它
+docker compose up -d         # 再起来
+docker compose down          # 停并删容器；data/ log/ 在宿主上，不受影响
+git pull && docker compose up -d --build   # 更新代码：重建镜像、换容器
+```
+
+镜像里带着 Python 3.11、全部运行依赖、ffmpeg / 7z / libmagic1（不用再跑 `setup_ffmpeg.py`），还有 memory 语义检索的 ONNX 模型——模型按 `modelManifest.json` 的 sha256 烘进镜像，和代码一起换版本，不挂卷。
+
+重启策略是 `on-failure` 而不是 `unless-stopped`：控制台 `/shutdown` 的退出码是 0，`unless-stopped` 会把它也拉起来，bot 就关不掉了；崩溃和 OOM 被杀是非 0 退出，两种策略下都会重启。只有 `docker stop` / `docker kill` 例外——Docker 把它们当手动停止，不应用重启策略，`docker kill` 完看到容器停在那里是正常的。`on-failure` 也没有次数上限：启动期就崩溃的容器会一直按最长 1 分钟的间隔重试，`docker compose ps` 里一直显示 `Restarting (1)` 就是这种情况，`docker compose logs` 能看到崩在哪。`/reboot` 则是原地 `execv`，容器和 PID 都不换，重启策略不参与。
+
+几处会碰到的情况：
+
+- **构建机连不上 huggingface.co**：`HF_ENDPOINT=https://hf-mirror.com docker compose build`，或者把这行写进 `.env`（compose 会读它做变量替换）。
+- **宿主用户 UID 不是 1000**：容器以 UID 1000 运行，写不进挂载目录——把 `compose.yml` 里 `user:` 那行取消注释，改成实际值。
+- **时区**：默认 `Asia/Shanghai`，时间戳按容器里的 `TZ` 算、和宿主时区无关，想要别的时区就在 `.env` 里设 `TZ`。
+- **代理填的是 `127.0.0.1`**：`.env` 里的 `TELEGRAM_PROXY` / `LLM_PROXY` 这些会原样注入容器，容器里的 `127.0.0.1` 是容器自己。改成宿主的局域网 IP，或者写 `http://host.docker.internal:7897`——`compose.yml` 的 `extra_hosts` 把这个名字映射到宿主的网桥地址。代理得监听在 `0.0.0.0` 或网桥地址上，只听 `127.0.0.1` 的话容器连不上。
+- **控制台读的是 stdin**：`compose.yml` 里 `stdin_open: true` 让容器的 stdin 一直开着，控制台才会阻塞等输入。systemd 下同理——unit 默认 `StandardInput=null`，stdin 是 `/dev/null`，bot 读到 EOF 就按关机处理、退出码 0：`Restart=on-failure` 不会再拉起它，`Restart=always` 则会拉起、退出、再拉起地循环。
+
 ---
 
 ## 客户端是怎么搭起来的
@@ -118,6 +158,9 @@ ZincNya_bot/
 ├── .env                            # 环境变量（不会被提交到 git）
 ├── .env.example                    # 环境变量模板
 ├── requirements/                   # 依赖分组（core / llm / todos / memory / dev / all）
+├── Dockerfile                      # 生产镜像（python:3.11-slim + 系统库 + 依赖 + memory 模型）
+├── compose.yml                     # 容器编排：挂载、重启策略、内存上限、控制台 TTY
+├── .dockerignore                   # 构建上下文排除项（密钥与运行期状态不进镜像）
 ├── pytest.ini                      # pytest 配置
 │
 ├── data/                           # 数据文件
@@ -734,6 +777,7 @@ python scripts/merge_data.py --source /path/to/other/data --apply
 **`缺失 ffmpeg`**
 - 跑 `python scripts/setup_ffmpeg.py` 自动配置，或照 `ffmpeg/README.md` 手动把可执行文件放进 `ffmpeg/` 目录；
 - 代码先找 `ffmpeg/ffmpeg`（Windows 是 `ffmpeg.exe`），找不到再找 `PATH`——包管理器装的 ffmpeg 不用再复制进目录；
+- 容器里镜像自带，不用配。
 
 ### LLM 功能
 
@@ -784,6 +828,10 @@ RestartForceExitStatus=137  # OOM 被 kill 时自动重启
 ```
 
 `MemoryMax` 具体值视服务器内存自行调整。**不配置也能正常运行**的……这只是防止极端情况下影响同机其他服务的保险措施。
+
+unit 默认 `StandardInput=null`，bot 的控制台读到 EOF 会直接按关机处理、退出码 0，`Restart=on-failure` 不会再拉起——往 unit 里放之前先看[「用容器跑」](#6-用容器跑linux-生产部署)一节末尾的「控制台读的是 stdin」那条。
+
+用容器跑的话，这两个上限写在 `compose.yml` 里：`mem_limit` 对应 `MemoryMax`，`mem_reservation` 对应 `MemoryHigh`；被 OOM 杀掉后 `docker compose ps` 会看到 `Exited (137)`，这是非 0 退出，`restart: on-failure` 会把容器拉起来，和 `RestartForceExitStatus=137` 是一回事。宿主开了 swap 的话还有一步——Docker 默认让容器再用等量的 swap（512m 的上限实际是 512m 内存 + 512m swap），内存超了先是变慢，两边都满了才 `Exited (137)`；想只按内存算，在 `compose.yml` 里加一行 `memswap_limit: 512m`（和 `mem_limit` 相等就是禁 swap）。有一点要清楚——下面那三层内置防护用 psutil 读的是**宿主**的可用内存，看不到容器的 cgroup 上限，所以在容器里超限时走的是被 OOM 杀这条，bot 自己不会先拒绝任务。
 
 
 <details>
