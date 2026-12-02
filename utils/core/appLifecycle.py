@@ -206,7 +206,7 @@ async def runBackgroundTasks(app, consoleTask):
     for task in backgroundTasks:
         task.cancel()
 
-    # 向控制台注入回车，解除线程池中 readline() 的阻塞
+    # 让控制台读取线程停止等待（POSIX 下它在轮询关机标志；Windows 下注入一个回车）
     # （控制台关机时 consoleTask 已完成，此操作无影响）
     from utils.inputHelper import interruptInput
     interruptInput()

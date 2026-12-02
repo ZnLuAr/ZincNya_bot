@@ -130,6 +130,7 @@ MODULES = {
             "tests/utils/llm/memory/test_memoryWriteGuard.py",
             "tests/utils/llm/memory/test_memoryLexical.py",
             "tests/utils/llm/memory/test_memoryRuntime.py",
+            "tests/utils/test_inputHelper.py",
             "tests/scripts/test_memoryModel.py",
             "tests/scripts/test_evaluateMemory.py",
             "tests/scripts/test_memoryPanel.py",
