@@ -14,6 +14,7 @@ import asyncio
 
 from handlers.cli import handleConsoleCommand
 
+from utils.core.logger import logSystemEvent, LogChildType
 from utils.core.stateManager import getStateManager
 from utils.inputHelper import asyncInput
 
@@ -54,6 +55,13 @@ async def consoleListener(app):
                     return "SHUTDOWN"
 
             except EOFError:
+                # stdin 关闭（attach 里 Ctrl-D、管道喂完、unit 没给 TTY）。和 /shutdown 一样留一条日志，
+                # 否则容器 Exited (0) 时在日志里查不到原因
+                await logSystemEvent(
+                    "控制台输入已关闭",
+                    "stdin 读到 EOF，按 /shutdown 处理",
+                    childType=LogChildType.WITH_ONE_CHILD
+                )
                 return "SHUTDOWN"
             except Exception as e:
                 print(f"❌ 控制台读取出错：{e}\n")

@@ -14,6 +14,8 @@ utils/inputHelper.py
 
 
 import sys
+import os
+import select
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +33,9 @@ executor: ThreadPoolExecutor = None
 # 关机标志：置为 True 后 syncInput 会立即返回空字符串
 _shuttingDown: bool = False
 _shuttingDownLock = threading.Lock()
+
+# POSIX 下 syncInput 轮询 stdin 的间隔：每次醒来看一眼关机标志
+_STDIN_POLL_SECONDS = 0.2
 
 
 
@@ -79,9 +84,9 @@ def interruptInput():
     """
     通知 syncInput 停止等待输入。
 
-    在 Windows 控制台下，readline() 无法被 close() 或 cancel() 打断。
-    此函数设置关机标志，并向控制台输入缓冲区写入一个回车，
-    使 readline() 立即返回，让线程池 Future 得以完成。
+    设置关机标志。POSIX 下 syncInput 在 select 轮询里每隔 _STDIN_POLL_SECONDS 看一次这个标志，
+    看到就返回。Windows 控制台下 readline() 无法被 close() 或 cancel() 打断，select 也不支持
+    控制台句柄，所以额外向控制台输入缓冲区写入一个回车，让 readline() 立即返回。
     """
     global _shuttingDown
     with _shuttingDownLock:
@@ -126,37 +131,87 @@ def interruptInput():
             )
         except Exception:
             pass
-    else:
-        try:
-            import os
-            import fcntl
-            import termios
 
-            # Unix: 优先向 TTY 输入队列注入一个回车，可靠唤醒阻塞中的 readline()
-            # 注意：使用的 TIOCSTI，在一些较新的 Linux 发行版或安全配置下可能被禁用
-            fd = sys.stdin.fileno()
-            if os.isatty(fd):
-                fcntl.ioctl(fd, termios.TIOCSTI, b'\n')
-            else:
-                sys.stdin.close()
-        except Exception:
-            try:
-                sys.stdin.close()
-            except Exception:
-                pass
+
+
+
+def _decodeStdin(chunks: bytearray) -> str:
+    """把 stdin 读到的字节按 sys.stdin 的编码和错误处理解码，和直接 readline() 一致"""
+    return bytes(chunks).decode(
+        getattr(sys.stdin, "encoding", None) or "utf-8",
+        getattr(sys.stdin, "errors", None) or "strict"
+    )
+
+
+def _readStdinLine() -> str | None:
+    """
+    读一行 stdin。
+
+    返回：
+        str - 读到的一行：以 "\\n" 结尾；stdin 在换行之前就关闭的话，是不带换行的残余部分
+              （管道里 printf '/help' 这种最后一行），下一次调用才返回 ""
+        "" - stdin 已关闭（EOF），且没有残余字节
+        None - 等待期间进入关机，没读任何输入
+
+    POSIX 下 stdin 有文件描述符时用 select 轮询它：可读才读，每次超时都看一眼关机标志，
+    关机中直接返回 None。这样远程关机不需要往终端注入回车（TIOCSTI 从 6.10 内核起默认关闭），
+    也不 close() 一个正被阻塞读的 stdin（close 会卡在读线程持有的缓冲区锁上）。
+    一次只读一个字节，避免把下一行读进本函数自己的缓冲区。
+
+    Windows 的 select 不支持控制台句柄，stdin 没有文件描述符（测试替身）或 select 报错时，
+    都退回 readline()——那条路上关机靠 interruptInput 注入回车，不会返回 None。
+    """
+    if sys.platform == "win32":
+        return sys.stdin.readline()
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, ValueError, OSError):
+        return sys.stdin.readline()
+
+    chunks = bytearray()
+    while True:
+        with _shuttingDownLock:
+            if _shuttingDown:
+                return None
+        try:
+            readable, _, _ = select.select([fd], [], [], _STDIN_POLL_SECONDS)
+        except (OSError, ValueError):
+            return sys.stdin.readline()
+        if not readable:
+            continue
+        try:
+            data = os.read(fd, 1)
+        except OSError:
+            # 终端已挂断（EIO）按 EOF 处理
+            data = b""
+        if data == b"":
+            # EOF 时手里还有没换行结尾的残余字节就先交出去，下一次调用才返回空串，
+            # 和 readline() 读最后一行的行为一致；chunks 为空时解码结果就是空串
+            return _decodeStdin(chunks)
+        chunks += data
+        if data == b"\n":
+            return _decodeStdin(chunks)
 
 
 
 
 def syncInput(prompt: str) -> str:
-    """同步输入函数，在线程池中执行"""
+    """同步输入函数，在线程池中执行；stdin 关闭（EOF）时抛 EOFError"""
     with _shuttingDownLock:
         if _shuttingDown:
             return ""
     sys.stdout.write(prompt)
     sys.stdout.flush()
-    line = sys.stdin.readline().rstrip('\n\r')
-    # 关机期间注入的回车，忽略掉
+    rawLine = _readStdinLine()
+    if rawLine is None:
+        # 等待期间进入关机，这一行作废
+        return ""
+    # 只有 stdin 关闭才会拿到空串，用户敲的空行是 "\n"。必须在 rstrip 之前判定：
+    # 剥掉换行后两者都是 ""，EOF 会被当空行跳过，stdin 已关闭的容器里 consoleListener 就此空转
+    if rawLine == "":
+        raise EOFError
+    line = rawLine.rstrip('\n\r')
+    # 关机期间 Windows 注入的回车，忽略掉
     with _shuttingDownLock:
         if _shuttingDown:
             return ""
@@ -178,6 +233,9 @@ async def asyncInput(prompt: str = "") -> str:
 
     返回:
         用户输入的字符串
+
+    异常:
+        EOFError: stdin 已关闭（管道喂完、终端 Ctrl-D）
     """
     loop = asyncio.get_event_loop()
     executor = getExecutor()
