@@ -88,7 +88,7 @@ python3 scripts/setup_ffmpeg.py
 ## 常见问题
 
 **Q: Bot 启动时提示找不到 ffmpeg ？**
-A: 请确保 `ffmpeg.exe`（Windows）或 `ffmpeg`（Linux）在这个文件夹里，而且有执行权限；
+A: 把 `ffmpeg.exe`（Windows）或 `ffmpeg`（Linux）放进这个文件夹，带执行权限；或者让 PATH 里有它（见下一问）；
 
 **Q: 我可以使用系统已经安装的 ffmpeg 吗？**
 A: 当然可以的。如果你的系统 PATH 中已经有 ffmpeg 了，Bot 会自动使用它的；
