@@ -79,7 +79,7 @@ BOT_TOKEN=your_bot_token_here
 
 ### 4. 配置 FFmpeg（FindSticker 功能需要）
 
-表情包下载功能需要 FFmpeg 来转换媒体格式，有两种装法，任选一个：
+表情包下载功能需要 FFmpeg 来转换媒体格式。bot 先找项目 `ffmpeg/` 目录，找不到再用 PATH 里的，所以下面两种装法和「用包管理器直接装进 PATH」任选一个都行：
 
 **自动配置** —— 让脚本替你搞定：
 
@@ -732,8 +732,8 @@ python scripts/merge_data.py --source /path/to/other/data --apply
 ### FindSticker 功能
 
 **`缺失 ffmpeg`**
-- 跑 `python scripts/setup_ffmpeg.py` 自动配置，或照 `ffmpeg/README.md` 手动来；
-- Windows：确认 `ffmpeg/bin/ffmpeg.exe` 在；Linux：确认 `ffmpeg` 在 `$PATH` 里（`which ffmpeg`）。
+- 跑 `python scripts/setup_ffmpeg.py` 自动配置，或照 `ffmpeg/README.md` 手动把可执行文件放进 `ffmpeg/` 目录；
+- 代码先找 `ffmpeg/ffmpeg`（Windows 是 `ffmpeg.exe`），找不到再找 `PATH`——包管理器装的 ffmpeg 不用再复制进目录；
 
 ### LLM 功能
 

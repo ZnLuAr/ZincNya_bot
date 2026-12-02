@@ -130,8 +130,8 @@ asyncio.create_task(
     - FFmpeg: 视频/图像转换（需要二进制文件）
 
 FFmpeg 路径：
-    - Windows: ffmpeg/ffmpeg.exe
-    - Linux/macOS: ffmpeg/ffmpeg
+    先找项目 ffmpeg/ 目录（Windows 是 ffmpeg.exe，其它平台是 ffmpeg），找不到再用 PATH 里的
+    （比如包管理器装的），见 _resolveFFmpeg()
 """
 
 
@@ -171,13 +171,29 @@ def _sanitizeSetName(name: str) -> str:
     return _SAFE_NAME_RE.sub('_', name) or 'sticker'
 
 
-if sys.platform == "win32":
-    FFMPEG = os.path.join(PROJECT_ROOT, "ffmpeg", "ffmpeg.exe")
-else:
-    FFMPEG = os.path.join(PROJECT_ROOT, "ffmpeg", "ffmpeg")
+def _resolveFFmpeg() -> str | None:
+    """
+    查找 ffmpeg 可执行文件
 
-if not os.path.isfile(FFMPEG):
-    FFMPEG = None   # 延迟到 convertToGif() 时再报错，避免阻塞整个 bot 启动
+    先看项目 ffmpeg/ 目录（scripts/setup_ffmpeg.py 的安装位置），再看系统 PATH
+    （比如包管理器安装的 ffmpeg）。
+
+    返回：
+        ffmpeg 可执行文件路径，找不到返回 None；报错延迟到 convertToGif()，
+        避免阻塞整个 bot 启动
+    """
+    if sys.platform == "win32":
+        localPath = os.path.join(PROJECT_ROOT, "ffmpeg", "ffmpeg.exe")
+    else:
+        localPath = os.path.join(PROJECT_ROOT, "ffmpeg", "ffmpeg")
+
+    if os.path.isfile(localPath):
+        return localPath
+
+    return shutil.which("ffmpeg")
+
+
+FFMPEG = _resolveFFmpeg()
 
 
 def _ensureFFmpeg():
@@ -185,7 +201,8 @@ def _ensureFFmpeg():
     if FFMPEG is None:
         raise RuntimeError(
             "缺失 ffmpeg 喵——\n"
-            "请运行 python scripts/setup_ffmpeg.py 或手动将 ffmpeg 放入 ffmpeg/ 目录"
+            "请运行 python scripts/setup_ffmpeg.py、把 ffmpeg 放入 ffmpeg/ 目录，"
+            "或确认它已在 PATH 里（which ffmpeg）"
         )
 
 

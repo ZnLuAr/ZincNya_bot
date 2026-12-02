@@ -4,6 +4,7 @@ tests/utils/test_stickerDownloader.py
 测试 utils/stickerDownloader.py
 """
 
+import sys
 import pytest
 import asyncio
 from unittest.mock import patch, AsyncMock, MagicMock
@@ -12,6 +13,7 @@ from telegram.error import TelegramError, NetworkError
 from utils.stickerDownloader import (
     _sanitizeSetName,
     getActiveGifJobs,
+    _resolveFFmpeg,
     _ensureFFmpeg,
     convertToGif,
     downloadEachOne,
@@ -76,6 +78,37 @@ def test_ensure_ffmpeg_available():
     with patch('utils.stickerDownloader.FFMPEG', "/path/to/ffmpeg"):
         # 不应抛出异常
         _ensureFFmpeg()
+
+
+# ============================================================================
+# _resolveFFmpeg() 测试
+# ============================================================================
+
+def test_resolve_ffmpeg_prefers_project_dir(tmp_path):
+    """项目 ffmpeg/ 目录里有可执行文件时，不用 PATH 上的那份"""
+    ffmpegDir = tmp_path / "ffmpeg"
+    ffmpegDir.mkdir()
+    localPath = ffmpegDir / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+    localPath.write_bytes(b"")
+
+    with patch('utils.stickerDownloader.PROJECT_ROOT', str(tmp_path)), \
+         patch('utils.stickerDownloader.shutil.which', return_value="/usr/bin/ffmpeg"):
+        assert _resolveFFmpeg() == str(localPath)
+
+
+def test_resolve_ffmpeg_falls_back_to_path(tmp_path):
+    """项目目录没有时取 PATH 上第一份"""
+    with patch('utils.stickerDownloader.PROJECT_ROOT', str(tmp_path)), \
+         patch('utils.stickerDownloader.shutil.which', return_value="/usr/bin/ffmpeg") as which:
+        assert _resolveFFmpeg() == "/usr/bin/ffmpeg"
+        which.assert_called_once_with("ffmpeg")
+
+
+def test_resolve_ffmpeg_not_found(tmp_path):
+    """两处都没有返回 None"""
+    with patch('utils.stickerDownloader.PROJECT_ROOT', str(tmp_path)), \
+         patch('utils.stickerDownloader.shutil.which', return_value=None):
+        assert _resolveFFmpeg() is None
 
 
 # ============================================================================
